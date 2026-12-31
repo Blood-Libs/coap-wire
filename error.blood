@@ -1,0 +1,57 @@
+/// Zero-allocation error taxonomy for CoAP wire decoding, encoding, Block-Wise options,
+/// Observe values, CoAP-over-TCP/WebSockets framing (RFC 8323), and CoRE Link Format (RFC 6690).
+///
+/// Every variant is `@derive(Copy, Eq, Show)` so zero-allocation views and
+/// `@budget(max_heap_allocs: 0)` callers remain allocation-free even on failure paths.
+namespace coap_wire
+
+/// All recoverable failure modes in `coap_wire`.
+@derive(Copy, Eq, Show)
+pub enum CoapError {
+    /// Input ended before the mandatory fixed header bytes were available.
+    TruncatedHeader { pub len: u64, pub needed: u64 }
+    /// CoAP UDP header version bits did not equal `1` (RFC 7252 Section 3).
+    UnsupportedVersion { pub version: u8 }
+    /// Token length nibble was in `9..=15` (RFC 7252 Section 3 / RFC 8323 Section 3.2).
+    InvalidTokenLength { pub tkl: u8 }
+    /// Input ended before all `tkl` token bytes could be read.
+    TruncatedToken { pub tkl: u8, pub remaining: u64 }
+    /// Reserved option delta nibble `15` encountered outside payload marker `0xFF`.
+    ReservedOptionDelta { pub offset: u64 }
+    /// Reserved option length nibble `15` encountered inside an option header.
+    ReservedOptionLength { pub offset: u64 }
+    /// Extended option delta exceeded `u16` or cumulative option number exceeded `65535`.
+    OptionDeltaOverflow { pub offset: u64 }
+    /// Extended option length exceeded `u16` range (`65535 + 269`).
+    OptionLengthOverflow { pub offset: u64 }
+    /// Input ended inside an option's extended delta/length bytes or value payload.
+    TruncatedOption { pub offset: u64, pub needed: u64 }
+    /// Payload marker `0xFF` was followed by zero payload bytes (RFC 7252 Section 3).
+    EmptyPayloadAfterMarker { pub offset: u64 }
+    /// Encoded packet or option exceeded configured maximum size or destination slice capacity.
+    PacketTooLarge { pub size: u64, pub limit: u64 }
+    /// Streaming writer received an option number smaller than the previous option number.
+    OptionOrderViolation { pub prev: u16, pub next: u16 }
+    /// Option value exceeded the maximum CoAP wire option length (`65804` bytes).
+    OptionValueTooLong { pub len: u64, pub max: u64 }
+    /// Compact big-endian `uint` option value had more bytes than the target integer width.
+    InvalidUintLength { pub len: u64, pub max_bytes: u64 }
+    /// RFC 7959 Block1/Block2 `szx` was `7` (reserved) or `> 6`.
+    InvalidBlockSzx { pub szx: u8 }
+    /// Block byte size cannot be represented in `16..=1024` bytes.
+    InvalidBlockSize { pub size: u32 }
+    /// RFC 7959 block number exceeded the 20-bit maximum (`1_048_575`).
+    InvalidBlockNum { pub num: u32 }
+    /// RFC 7641 Observe sequence number exceeded the 24-bit maximum (`16_777_215`).
+    InvalidObserveValue { pub value: u32 }
+    /// Unrecognized IANA Content-Format number when strict lookup is requested.
+    InvalidContentFormat { pub raw: u16 }
+    /// Message code string did not match `"c.dd"` with `c in 0..=7` and `dd in 0..=31`.
+    InvalidCodeFormat
+    /// Option or Link-Format payload contained ill-formed UTF-8 starting at byte `at`.
+    InvalidUtf8 { pub at: u64 }
+    /// Malformed or truncated RFC 8323 CoAP-over-TCP/WebSockets frame.
+    InvalidTcpFrame { pub offset: u64 }
+    /// Syntax error while parsing RFC 6690 CoRE Link Format at byte `offset`.
+    InvalidLinkFormat { pub offset: u64 }
+}

@@ -1,0 +1,311 @@
+/// CoAP over TCP, TLS, and WebSockets framing codec (RFC 8323).
+///
+/// Implements the variable-length framing header (`len_nibble` 0..=12, 13 -> +1B, 14 -> +2B,
+/// 15 -> +4B), strict `tkl` (0..=8), `code`, inline `token`, delta-encoded options, `0xFF`
+/// non-empty payload marker, multi-frame stream iteration, WebSockets (`len_nibble == 0`),
+/// and RFC 8323 Section 5 signaling option constants.
+namespace coap_wire
+
+// ---------------------------------------------------------------------------
+// RFC 8323 Section 5 Signaling Option Numbers
+// ---------------------------------------------------------------------------
+
+/// CSM (`7.01`) option `2`: Max-Message-Size (uint, 0-4 B).
+pub const CSM_OPT_MAX_MESSAGE_SIZE: u16 = 2u16
+/// CSM (`7.01`) option `4`: Block-Wise-Transfer (empty, 0 B).
+pub const CSM_OPT_BLOCK_WISE_TRANSFER: u16 = 4u16
+/// Ping (`7.02`) / Pong (`7.03`) option `2`: Custody (empty, 0 B).
+pub const PING_OPT_CUSTODY: u16 = 2u16
+/// Release (`7.04`) option `2`: Alternative-Address (string, 1-255 B).
+pub const RELEASE_OPT_ALT_ADDRESS: u16 = 2u16
+/// Release (`7.04`) option `4`: Hold-Off (uint, 0-3 B).
+pub const RELEASE_OPT_HOLD_OFF: u16 = 4u16
+/// Abort (`7.05`) option `2`: Bad-CSM-Option (uint, 0-2 B).
+pub const ABORT_OPT_BAD_CSM_OPTION: u16 = 2u16
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc TcpPacketView (@derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation, `@derive(Copy)` validated view over a single RFC 8323 CoAP-over-TCP/WS frame.
+@derive(Copy)
+pub struct TcpPacketView {
+    /// Total byte length of this TCP/WS frame (header + ext_len + code + token + options + payload).
+    pub frame_len: u64
+    priv data: [u8]
+    priv options_end: u64
+    priv payload_start: u64
+    /// Number of decoded options in this frame.
+    pub option_count: u32
+    /// Inline token bytes (`0..=8` active bytes).
+    pub token: Token
+    /// CoAP message code (request, response, empty, or RFC 8323 signaling `7.xx`).
+    pub code: MessageCode
+    /// Token length (`0..=8`).
+    pub token_len: u8
+    priv token_start: u8
+    priv options_start: u8
+}
+
+/// Parse one RFC 8323 CoAP-over-TCP/TLS frame from the beginning of `buf` (zero heap allocations).
+///
+/// Additional frames may follow at `buf[view.frame_len..]`.
+pub fn TcpPacketView.parse(buf: [u8]) -> TcpPacketView fails { CoapError } {
+    let n: u64 = buf.len()
+    if n < 2u64 {
+        fail .TruncatedHeader { len: n, needed: 2u64 }
+    }
+    let b0: u8 = buf[0u64]
+    let len_nib: u8 = (b0 >> 4u8) & 0x0Fu8
+    let tkl: u8 = b0 & 0x0Fu8
+    if tkl > MAX_TOKEN_LEN {
+        fail .InvalidTokenLength { tkl }
+    }
+
+    let p: u64 = 1u64
+    let body_len: u64 = if len_nib <= 12u8 {
+        len_nib.to_u64()
+    } else if len_nib == 13u8 {
+        if n - p < 2u64 {
+            fail .InvalidTcpFrame { offset: p }
+        }
+        let ext1: u64 = buf[p].to_u64() + 13u64
+        p += 1u64
+        ext1
+    } else if len_nib == 14u8 {
+        if n - p < 3u64 {
+            fail .InvalidTcpFrame { offset: p }
+        }
+        let ext2: u64 = std.bytes.load_u16_be(buf, p).to_u64() + 269u64
+        p += 2u64
+        ext2
+    } else {
+        // len_nib == 15 -> 4-byte BE extended length + 65805 (RFC 8323 Section 3.2)
+        if n - p < 5u64 {
+            fail .InvalidTcpFrame { offset: p }
+        }
+        let ext4: u64 = std.bytes.load_u32_be(buf, p).to_u64() + 65805u64
+        p += 4u64
+        ext4
+    }
+
+    // Code byte
+    if p >= n {
+        fail .InvalidTcpFrame { offset: p }
+    }
+    let code: MessageCode = MessageCode { raw: buf[p] }
+    p += 1u64
+
+    // Token bytes
+    let tkl_u64: u64 = tkl.to_u64()
+    if n - p < tkl_u64 {
+        fail .TruncatedToken { tkl, remaining: n - p }
+    }
+    let token_start: u64 = p
+    let tok: Token = Token.from_slice(buf[token_start..token_start + tkl_u64])?
+    p += tkl_u64
+
+    // Body (options + optional 0xFF + payload)
+    if n - p < body_len {
+        fail .InvalidTcpFrame { offset: p }
+    }
+    let opt_start: u64 = p
+    let frame_end: u64 = p + body_len
+    let scan: OptionsScan = scan_options_and_payload(buf, opt_start, frame_end)?
+
+    TcpPacketView {
+        frame_len: frame_end,
+        data: buf,
+        options_end: scan.options_end,
+        payload_start: scan.payload_start,
+        option_count: scan.option_count,
+        token: tok,
+        code,
+        token_len: tkl,
+        token_start: token_start.to_u8(),
+        options_start: opt_start.to_u8(),
+    }
+}
+
+/// Parse one RFC 8323 TCP frame and require that it consumes `buf` completely.
+pub fn TcpPacketView.parse_exact(buf: [u8]) -> TcpPacketView fails { CoapError } {
+    let v: TcpPacketView = TcpPacketView.parse(buf)?
+    if v.frame_len != buf.len() {
+        fail .InvalidTcpFrame { offset: v.frame_len }
+    }
+    v
+}
+
+/// Parse a CoAP-over-WebSockets frame (RFC 8323 Section 4.2: `len_nibble == 0`, length comes from WS frame).
+pub fn TcpPacketView.parse_ws(buf: [u8]) -> TcpPacketView fails { CoapError } {
+    let n: u64 = buf.len()
+    if n < 2u64 {
+        fail .TruncatedHeader { len: n, needed: 2u64 }
+    }
+    let b0: u8 = buf[0u64]
+    let len_nib: u8 = (b0 >> 4u8) & 0x0Fu8
+    if len_nib != 0u8 {
+        fail .InvalidTcpFrame { offset: 0u64 }
+    }
+    let tkl: u8 = b0 & 0x0Fu8
+    if tkl > MAX_TOKEN_LEN {
+        fail .InvalidTokenLength { tkl }
+    }
+    let code: MessageCode = MessageCode { raw: buf[1u64] }
+    let tkl_u64: u64 = tkl.to_u64()
+    if n - 2u64 < tkl_u64 {
+        fail .TruncatedToken { tkl, remaining: n - 2u64 }
+    }
+    let token_start: u64 = 2u64
+    let tok: Token = Token.from_slice(buf[token_start..token_start + tkl_u64])?
+    let opt_start: u64 = token_start + tkl_u64
+    let scan: OptionsScan = scan_options_and_payload(buf, opt_start, n)?
+
+    TcpPacketView {
+        frame_len: n,
+        data: buf,
+        options_end: scan.options_end,
+        payload_start: scan.payload_start,
+        option_count: scan.option_count,
+        token: tok,
+        code,
+        token_len: tkl,
+        token_start: token_start.to_u8(),
+        options_start: opt_start.to_u8(),
+    }
+}
+
+/// Borrow the token slice (`0..=8` bytes) from the underlying frame buffer.
+@inline(always)
+pub fn TcpPacketView.token_slice(v: TcpPacketView) -> [u8] {
+    v.data[v.token_start.to_u64()..v.options_start.to_u64()]
+}
+
+/// Create a zero-allocation `OptionIter` over all options in this TCP/WS frame.
+@inline(always)
+pub fn TcpPacketView.options(v: TcpPacketView) -> OptionIter {
+    OptionIter.range(v.data, v.options_start.to_u64(), v.options_end)
+}
+
+/// Borrow the payload slice (empty slice when no payload is present).
+@inline(always)
+pub fn TcpPacketView.payload(v: TcpPacketView) -> [u8] {
+    v.data[v.payload_start..v.frame_len]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc TcpStreamIter (iterates concatenated RFC 8323 TCP frames)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` iterator over a buffer containing concatenated RFC 8323 TCP frames.
+@derive(Copy)
+pub struct TcpStreamIter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+/// Create a `TcpStreamIter` over `data`.
+@inline(always)
+pub fn TcpStreamIter.new(data: [u8]) -> TcpStreamIter {
+    TcpStreamIter { data, pos: 0u64 }
+}
+
+/// Current byte offset within the stream buffer.
+@inline(always)
+pub fn TcpStreamIter.pos(it: TcpStreamIter) -> u64 {
+    it.pos
+}
+
+/// Decode the next RFC 8323 TCP frame, or `.None` when all bytes have been consumed.
+pub fn TcpStreamIter.next(mut it: TcpStreamIter) -> Option<TcpPacketView> fails { CoapError } {
+    if it.pos >= it.data.len() {
+        return .None
+    }
+    let slice: [u8] = it.data[it.pos..it.data.len()]
+    let frame: TcpPacketView = TcpPacketView.parse(slice)?
+    it.pos += frame.frame_len
+    .Some(frame)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8323 CoAP-over-TCP & WebSockets Encoders
+// ---------------------------------------------------------------------------
+
+/// Encode an RFC 8323 CoAP-over-TCP/TLS frame into `out`.
+pub fn encode_tcp_into(
+    code: MessageCode,
+    token: [u8],
+    options: [PacketOption],
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) fails { CoapError } {
+    let tok: Token = Token.from_slice(token)?
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + payload.len())
+    encode_options_and_payload_into(options, payload, code.is_empty(), mut body)?
+    let body_len: u64 = body.len()
+    let tkl: u8 = tok.len
+
+    if body_len <= 12u64 {
+        out.push_byte((body_len.to_u8() << 4u8) | tkl)
+    } else if body_len < 269u64 {
+        out.push_byte((13u8 << 4u8) | tkl)
+        out.push_byte((body_len - 13u64).to_u8())
+    } else if body_len < 65805u64 {
+        out.push_byte((14u8 << 4u8) | tkl)
+        out.push_u16_be((body_len - 269u64).to_u16())
+    } else {
+        let ext4: u64 = body_len - 65805u64
+        if ext4 > 0xFFFF_FFFFu64 {
+            fail .PacketTooLarge { size: body_len, limit: 0xFFFF_FFFFu64 + 65805u64 }
+        }
+        out.push_byte((15u8 << 4u8) | tkl)
+        out.push_u32_be(ext4.to_u32())
+    }
+
+    out.push_byte(code.raw)
+    tok.write_into(mut out)
+    out.push_bytes(body.view_of())
+}
+
+/// Encode an owned `Packet` as an RFC 8323 CoAP-over-TCP/TLS frame into `out`.
+pub fn encode_tcp_packet_into(packet: Packet, mut out: std.bytes.Bytes) fails { CoapError } {
+    let tok: Vec<u8> = packet.header.token.to_vec()
+    encode_tcp_into(
+        packet.header.code,
+        tok.view_of(),
+        packet.options.view_of(),
+        packet.payload.view_of(),
+        mut out,
+    )?
+}
+
+/// Encode an owned `Packet` as an RFC 8323 CoAP-over-TCP/TLS frame `Vec<u8>`.
+pub fn encode_tcp_packet(packet: Packet) -> Vec<u8> fails { CoapError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + packet.payload.len())
+    encode_tcp_packet_into(packet, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode an owned `Packet` as an RFC 8323 Section 4.2 CoAP-over-WebSockets frame into `out`.
+pub fn encode_ws_packet_into(packet: Packet, mut out: std.bytes.Bytes) fails { CoapError } {
+    let tkl: u8 = packet.header.token.len
+    if tkl > MAX_TOKEN_LEN {
+        fail .InvalidTokenLength { tkl }
+    }
+    out.push_byte(tkl & 0x0Fu8)
+    out.push_byte(packet.header.code.raw)
+    packet.header.token.write_into(mut out)
+    encode_options_and_payload_into(
+        packet.options.view_of(),
+        packet.payload.view_of(),
+        packet.header.code.is_empty(),
+        mut out,
+    )?
+}
+
+/// Encode an owned `Packet` as an RFC 8323 Section 4.2 CoAP-over-WebSockets frame `Vec<u8>`.
+pub fn encode_ws_packet(packet: Packet) -> Vec<u8> fails { CoapError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + packet.payload.len())
+    encode_ws_packet_into(packet, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}

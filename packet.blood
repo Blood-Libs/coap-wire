@@ -1,0 +1,586 @@
+/// Zero-allocation CoAP UDP `PacketView`, streaming zero-alloc `SliceWriter`, and owned `Packet`
+/// with canonical RFC 7252 option-sorted serialization.
+namespace coap_wire
+
+// ---------------------------------------------------------------------------
+// PacketView (Zero-Alloc @derive(Copy) View over [u8])
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation, `@derive(Copy)` validated view over a CoAP UDP datagram (RFC 7252).
+@derive(Copy)
+pub struct PacketView {
+    /// Decoded 4-byte UDP header and inline `0..=8`-byte token.
+    pub header: Header
+    /// Count of decoded CoAP options in the packet.
+    pub option_count: u32
+    priv data: [u8]
+    priv options_end: u32
+    priv payload_start: u32
+    priv payload_len: u32
+}
+
+/// Parse and strictly validate a CoAP UDP datagram with zero heap allocations.
+@inline
+pub fn PacketView.parse(buf: [u8]) -> PacketView fails { CoapError } {
+    if buf.len() > 0xFFFF_FFFFu64 {
+        fail .PacketTooLarge { size: buf.len(), limit: 0xFFFF_FFFFu64 }
+    }
+    let header: Header = Header.decode_udp(buf)?
+    let opt_start: u64 = 4u64 + header.token_len.to_u64()
+    let scan: OptionsScan = scan_options_and_payload(buf, opt_start, buf.len())?
+    PacketView {
+        header,
+        option_count: scan.option_count,
+        data: buf,
+        options_end: scan.options_end.to_u32(),
+        payload_start: scan.payload_start.to_u32(),
+        payload_len: scan.payload_len.to_u32(),
+    }
+}
+
+/// Borrow the token slice (`0..=8` bytes) directly from the underlying packet buffer.
+@inline(always)
+pub fn PacketView.token(v: PacketView) -> [u8] {
+    v.data[4u64..4u64 + v.header.token_len.to_u64()]
+}
+
+/// Borrow the raw encoded options region (excluding header, token, and payload marker).
+@inline(always)
+pub fn PacketView.options_raw(v: PacketView) -> [u8] {
+    v.data[4u64 + v.header.token_len.to_u64()..v.options_end.to_u64()]
+}
+
+/// Create a zero-allocation `OptionIter` over all options in this packet.
+@inline(always)
+pub fn PacketView.options(v: PacketView) -> OptionIter {
+    OptionIter.range(v.data, 4u64 + v.header.token_len.to_u64(), v.options_end.to_u64())
+}
+
+/// Borrow the payload slice (empty slice when the packet has no payload).
+@inline(always)
+pub fn PacketView.payload(v: PacketView) -> [u8] {
+    let ps: u64 = v.payload_start.to_u64()
+    v.data[ps..ps + v.payload_len.to_u64()]
+}
+
+/// True iff this packet carries a non-empty payload.
+@inline(always)
+pub fn PacketView.has_payload(v: PacketView) -> bool {
+    v.payload_len > 0u32
+}
+
+/// Borrow the full wire bytes backing this view.
+@inline(always)
+pub fn PacketView.wire_bytes(v: PacketView) -> [u8] {
+    v.data
+}
+
+/// Look up the first occurrence of option `opt` without allocating.
+pub fn PacketView.first_option(v: PacketView, opt: CoapOption) -> Option<[u8]> {
+    let target: u16 = opt.to_u16()
+    let it: OptionIter = v.options()
+    loop {
+        let next: Option<OptionView> = it.next() catch {
+            CoapError.TruncatedHeader { .. }
+            | CoapError.UnsupportedVersion { .. }
+            | CoapError.InvalidTokenLength { .. }
+            | CoapError.TruncatedToken { .. }
+            | CoapError.ReservedOptionDelta { .. }
+            | CoapError.ReservedOptionLength { .. }
+            | CoapError.OptionDeltaOverflow { .. }
+            | CoapError.OptionLengthOverflow { .. }
+            | CoapError.TruncatedOption { .. }
+            | CoapError.EmptyPayloadAfterMarker { .. }
+            | CoapError.PacketTooLarge { .. }
+            | CoapError.OptionOrderViolation { .. }
+            | CoapError.OptionValueTooLong { .. }
+            | CoapError.InvalidUintLength { .. }
+            | CoapError.InvalidBlockSzx { .. }
+            | CoapError.InvalidBlockSize { .. }
+            | CoapError.InvalidBlockNum { .. }
+            | CoapError.InvalidObserveValue { .. }
+            | CoapError.InvalidContentFormat { .. }
+            | CoapError.InvalidCodeFormat
+            | CoapError.InvalidUtf8 { .. }
+            | CoapError.InvalidTcpFrame { .. }
+            | CoapError.InvalidLinkFormat { .. } => return .None,
+        }
+        match next {
+            .Some(ov) => {
+                if ov.number == target {
+                    let s: u64 = ov.value_start
+                    let e: u64 = s + ov.value.len()
+                    return .Some(v.data[s..e])
+                }
+                if ov.number > target {
+                    return .None
+                }
+            },
+            .None => return .None,
+        }
+    }
+}
+
+/// Decode the `Content-Format` option (`12`), if present.
+pub fn PacketView.content_format(v: PacketView) -> Option<ContentFormat> fails { CoapError } {
+    match v.first_option(.ContentFormat) {
+        .Some(raw) => .Some(ContentFormat.decode(raw)?),
+        .None => .None,
+    }
+}
+
+/// Decode the `Observe` option (`6`, RFC 7641), if present.
+pub fn PacketView.observe(v: PacketView) -> Option<u32> fails { CoapError } {
+    match v.first_option(.Observe) {
+        .Some(raw) => .Some(decode_observe(raw)?),
+        .None => .None,
+    }
+}
+
+/// Decode the `Block1` option (`27`, RFC 7959), if present.
+pub fn PacketView.block1(v: PacketView) -> Option<BlockValue> fails { CoapError } {
+    match v.first_option(.Block1) {
+        .Some(raw) => .Some(BlockValue.decode(raw)?),
+        .None => .None,
+    }
+}
+
+/// Decode the `Block2` option (`23`, RFC 7959), if present.
+pub fn PacketView.block2(v: PacketView) -> Option<BlockValue> fails { CoapError } {
+    match v.first_option(.Block2) {
+        .Some(raw) => .Some(BlockValue.decode(raw)?),
+        .None => .None,
+    }
+}
+
+/// Decode the `Max-Age` option (`14`), if present.
+pub fn PacketView.max_age(v: PacketView) -> Option<u32> fails { CoapError } {
+    match v.first_option(.MaxAge) {
+        .Some(raw) => .Some(decode_uint32(raw)?),
+        .None => .None,
+    }
+}
+
+/// Decode the `Size1` option (`60`), if present.
+pub fn PacketView.size1(v: PacketView) -> Option<u32> fails { CoapError } {
+    match v.first_option(.Size1) {
+        .Some(raw) => .Some(decode_uint32(raw)?),
+        .None => .None,
+    }
+}
+
+/// Decode the `Size2` option (`28`), if present.
+pub fn PacketView.size2(v: PacketView) -> Option<u32> fails { CoapError } {
+    match v.first_option(.Size2) {
+        .Some(raw) => .Some(decode_uint32(raw)?),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc SliceWriter (Streaming Canonical UDP Encoder into caller [u8])
+// ---------------------------------------------------------------------------
+
+/// Streaming zero-allocation CoAP UDP encoder writing directly into a caller-provided `mut [u8]`.
+@derive(Copy, Eq, Show)
+pub struct SliceWriter {
+    priv pos: u64
+    priv last_option: u16
+    priv code_empty: bool
+    priv payload_written: bool
+}
+
+/// Begin writing a CoAP UDP packet into `dst` starting at offset `0`.
+@inline
+pub fn SliceWriter.begin(
+    mut dst: [u8],
+    msg_type: MessageType,
+    code: MessageCode,
+    message_id: u16,
+    token: [u8],
+) -> SliceWriter fails { CoapError } {
+    let hdr: Header = Header.with_token(msg_type, code, message_id, token)?
+    SliceWriter.begin_header(mut dst, hdr)?
+}
+
+/// Begin writing a CoAP UDP packet from a pre-built `Header` into `dst`.
+@inline
+pub fn SliceWriter.begin_header(mut dst: [u8], header: Header) -> SliceWriter fails { CoapError } {
+    let pos: u64 = header.encode_udp_slice(mut dst, 0u64)?
+    SliceWriter {
+        pos,
+        last_option: 0u16,
+        code_empty: header.code.is_empty(),
+        payload_written: false,
+    }
+}
+
+/// Number of bytes written into `dst` so far.
+@inline(always)
+pub fn SliceWriter.len(w: SliceWriter) -> u64 {
+    w.pos
+}
+
+/// Append a single option in non-decreasing option-number order (`number >= last_option`).
+@inline
+pub fn SliceWriter.write_option(
+    mut w: SliceWriter,
+    mut dst: [u8],
+    number: u16,
+    value: [u8],
+) fails { CoapError } {
+    if number < w.last_option {
+        fail .OptionOrderViolation { prev: w.last_option, next: number }
+    }
+    let delta: u16 = number - w.last_option
+    let p: u64 = encode_option_header_slice(delta, value.len(), mut dst, w.pos)?
+    let vlen: u64 = value.len()
+    if dst.len() < p || dst.len() - p < vlen {
+        fail .PacketTooLarge { size: p + vlen, limit: dst.len() }
+    }
+    if vlen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[p..p + vlen], value)
+    }
+    w.pos = p + vlen
+    w.last_option = number
+}
+
+/// Append the optional payload (writes `0xFF` + `payload` only when non-empty and code != Empty).
+@inline
+pub fn SliceWriter.write_payload(
+    mut w: SliceWriter,
+    mut dst: [u8],
+    payload: [u8],
+) fails { CoapError } {
+    let plen: u64 = payload.len()
+    if plen == 0u64 || w.code_empty {
+        w.payload_written = true
+        return
+    }
+    let need: u64 = 1u64 + plen
+    if dst.len() < w.pos || dst.len() - w.pos < need {
+        fail .PacketTooLarge { size: w.pos + need, limit: dst.len() }
+    }
+    dst[w.pos] = PAYLOAD_MARKER
+    let pay_start: u64 = w.pos + 1u64
+    let _ = std.slice.copy_bytes(mut dst[pay_start..pay_start + plen], payload)
+    w.pos = pay_start + plen
+    w.payload_written = true
+}
+
+/// Re-encode a validated `PacketView` into `dst` (header + token + all options + payload) with zero heap allocations.
+@inline
+pub fn reencode_view_into_slice(v: PacketView, mut dst: [u8]) -> u64 fails { CoapError } {
+    let w: SliceWriter = SliceWriter.begin_header(mut dst, v.header)?
+    let it: OptionIter = v.options()
+    loop {
+        match it.next()? {
+            .Some(ov) => w.write_option(mut dst, ov.number, ov.value)?,
+            .None => break,
+        }
+    }
+    w.write_payload(mut dst, v.payload())?
+    w.len()
+}
+
+// ---------------------------------------------------------------------------
+// Owned Packet & Canonical Option-Sorted Encoder
+// ---------------------------------------------------------------------------
+
+/// Owned CoAP option entry (`number` + raw `value` bytes).
+@derive(Eq, Show)
+pub struct PacketOption {
+    pub number: u16
+    pub value: Vec<u8>
+}
+
+/// Owned, mutable CoAP packet supporting arbitrary-order option insertion and canonical wire encoding.
+@derive(Eq, Show)
+pub struct Packet {
+    pub header: Header
+    pub options: Vec<PacketOption>
+    pub payload: Vec<u8>
+}
+
+/// Create a new owned CoAP v1 packet with empty token, no options, and empty payload.
+pub fn Packet.new(msg_type: MessageType, code: MessageCode, message_id: u16) -> Packet {
+    Packet {
+        header: Header.new(msg_type, code, message_id),
+        options: [],
+        payload: [],
+    }
+}
+
+/// Materialize an owned `Packet` from a validated `PacketView`.
+pub fn Packet.from_view(v: PacketView) -> Packet fails { CoapError } {
+    let opts: Vec<PacketOption> = Vec.with_capacity<PacketOption>(v.option_count.to_u64())
+    let it: OptionIter = v.options()
+    loop {
+        match it.next()? {
+            .Some(ov) => {
+                opts.push(PacketOption {
+                    number: ov.number,
+                    value: ov.value.to_vec(),
+                })
+            },
+            .None => break,
+        }
+    }
+    Packet {
+        header: v.header,
+        options: move opts,
+        payload: v.payload().to_vec(),
+    }
+}
+
+/// Decode a wire CoAP UDP datagram directly into an owned `Packet`.
+pub fn Packet.decode(buf: [u8]) -> Packet fails { CoapError } {
+    let v: PacketView = PacketView.parse(buf)?
+    Packet.from_view(v)?
+}
+
+/// Set the packet's token (`0..=8` bytes).
+pub fn Packet.set_token(mut p: Packet, token: [u8]) fails { CoapError } {
+    let tok: Token = Token.from_slice(token)?
+    p.header.token = tok
+    p.header.token_len = tok.len
+}
+
+/// Copy the packet's active token bytes into a `Vec<u8>`.
+pub fn Packet.token_bytes(p: Packet) -> Vec<u8> {
+    p.header.token.to_vec()
+}
+
+/// Append an option with an owned byte vector.
+pub fn Packet.add_option(mut p: Packet, opt: CoapOption, move value: Vec<u8>) {
+    p.options.push(PacketOption { number: opt.to_u16(), value: move value })
+}
+
+/// Append an option by copying `value` bytes.
+pub fn Packet.add_option_bytes(mut p: Packet, opt: CoapOption, value: [u8]) {
+    p.options.push(PacketOption { number: opt.to_u16(), value: value.to_vec() })
+}
+
+/// Append a UTF-8 string option (such as `UriPath`, `UriQuery`, `UriHost`).
+pub fn Packet.add_option_str(mut p: Packet, opt: CoapOption, s: str) {
+    p.options.push(PacketOption { number: opt.to_u16(), value: std.bytes.of_str(s) })
+}
+
+/// Append a compact big-endian `uint` option (`0..=4` bytes).
+pub fn Packet.add_option_uint(mut p: Packet, opt: CoapOption, v: u32) {
+    p.options.push(PacketOption { number: opt.to_u16(), value: encode_uint32(v) })
+}
+
+/// Remove all occurrences of `opt`.
+pub fn Packet.clear_option(mut p: Packet, opt: CoapOption) {
+    let target: u16 = opt.to_u16()
+    let kept: Vec<PacketOption> = Vec.with_capacity<PacketOption>(p.options.len())
+    let old: Vec<PacketOption> = std.mem.replace<Vec<PacketOption>>(mut p.options, [])
+    for entry in move old {
+        if entry.number != target {
+            kept.push(move entry)
+        }
+    }
+    p.options = move kept
+}
+
+/// Set the `Content-Format` option (`12`), replacing any previous value.
+pub fn Packet.set_content_format(mut p: Packet, cf: ContentFormat) {
+    p.clear_option(.ContentFormat)
+    p.add_option(.ContentFormat, cf.encode())
+}
+
+/// Set the `Observe` option (`6`, RFC 7641), replacing any previous value.
+pub fn Packet.set_observe(mut p: Packet, seq: u32) fails { CoapError } {
+    let enc: Vec<u8> = encode_observe(seq)?
+    p.clear_option(.Observe)
+    p.add_option(.Observe, move enc)
+}
+
+/// Set the `Block1` option (`27`, RFC 7959), replacing any previous value.
+pub fn Packet.set_block1(mut p: Packet, b: BlockValue) {
+    p.clear_option(.Block1)
+    p.add_option(.Block1, b.encode())
+}
+
+/// Set the `Block2` option (`23`, RFC 7959), replacing any previous value.
+pub fn Packet.set_block2(mut p: Packet, b: BlockValue) {
+    p.clear_option(.Block2)
+    p.add_option(.Block2, b.encode())
+}
+
+/// Set `Uri-Path` options by splitting `path` on `'/'` (ignoring empty leading/trailing slashes).
+pub fn Packet.set_uri_path(mut p: Packet, path: str) {
+    p.clear_option(.UriPath)
+    let segs: Vec<str> = path.split("/")
+    for seg in move segs {
+        if !seg.is_empty() {
+            p.add_option_str(.UriPath, seg)
+        }
+    }
+}
+
+/// Join all `Uri-Path` options with `'/'` into a single path string.
+pub fn Packet.uri_path(p: Packet) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first: bool = true
+    let i: u64 = 0u64
+    let n: u64 = p.options.len()
+    while i < n {
+        if p.options[i].number == 11u16 {
+            if !first {
+                out.push_byte(47u8)
+            }
+            first = false
+            out.push_bytes(p.options[i].value.view_of())
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Replace the packet payload with an owned byte vector.
+pub fn Packet.set_payload(mut p: Packet, move payload: Vec<u8>) {
+    p.payload = move payload
+}
+
+/// Replace the packet payload by copying from a byte slice.
+pub fn Packet.set_payload_bytes(mut p: Packet, payload: [u8]) {
+    p.payload = payload.to_vec()
+}
+
+/// Find the index of the first option matching `opt`, if any.
+pub fn Packet.first_option_index(p: Packet, opt: CoapOption) -> Option<u64> {
+    let target: u16 = opt.to_u16()
+    let i: u64 = 0u64
+    let n: u64 = p.options.len()
+    while i < n {
+        if p.options[i].number == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Decode the first `Content-Format` option, if present.
+pub fn Packet.content_format(p: Packet) -> Option<ContentFormat> fails { CoapError } {
+    match p.first_option_index(.ContentFormat) {
+        .Some(idx) => .Some(ContentFormat.decode(p.options[idx].value.view_of())?),
+        .None => .None,
+    }
+}
+
+/// Decode the first `Observe` option, if present.
+pub fn Packet.observe(p: Packet) -> Option<u32> fails { CoapError } {
+    match p.first_option_index(.Observe) {
+        .Some(idx) => .Some(decode_observe(p.options[idx].value.view_of())?),
+        .None => .None,
+    }
+}
+
+/// Decode the first `Block1` option, if present.
+pub fn Packet.block1(p: Packet) -> Option<BlockValue> fails { CoapError } {
+    match p.first_option_index(.Block1) {
+        .Some(idx) => .Some(BlockValue.decode(p.options[idx].value.view_of())?),
+        .None => .None,
+    }
+}
+
+/// Decode the first `Block2` option, if present.
+pub fn Packet.block2(p: Packet) -> Option<BlockValue> fails { CoapError } {
+    match p.first_option_index(.Block2) {
+        .Some(idx) => .Some(BlockValue.decode(p.options[idx].value.view_of())?),
+        .None => .None,
+    }
+}
+
+/// Compute a stable ascending sort permutation of `options` by `PacketOption.number`.
+/// Preserves original relative order of repeatable options with equal numbers (RFC 7252 Section 5.4.5).
+priv fn sorted_option_indices(options: [PacketOption]) -> Vec<u64> {
+    let n: u64 = options.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    // Stable insertion sort (O(n) for already-sorted packets, zero extra allocations).
+    let k: u64 = 1u64
+    while k < n {
+        let key_idx: u64 = order[k]
+        let key_num: u16 = options[key_idx].number
+        let j: u64 = k
+        while j > 0u64 && options[order[j - 1u64]].number > key_num {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key_idx
+        k += 1u64
+    }
+    order
+}
+
+/// Append canonical delta-encoded options (stably sorted by option number) and optional payload into `out`.
+priv fn encode_options_and_payload_into(
+    options: [PacketOption],
+    payload: [u8],
+    code_empty: bool,
+    mut out: std.bytes.Bytes,
+) fails { CoapError } {
+    let order: Vec<u64> = sorted_option_indices(options)
+    let last_num: u16 = 0u16
+    let i: u64 = 0u64
+    let n: u64 = order.len()
+    while i < n {
+        let idx: u64 = order[i]
+        let num: u16 = options[idx].number
+        let val: [u8] = options[idx].value.view_of()
+        let delta: u16 = num - last_num
+        encode_option_header_into(delta, val.len(), mut out)?
+        out.push_bytes(val)
+        last_num = num
+        i += 1u64
+    }
+    if !code_empty && payload.len() > 0u64 {
+        out.push_byte(PAYLOAD_MARKER)
+        out.push_bytes(payload)
+    }
+}
+
+/// Encode `packet` in canonical RFC 7252 UDP wire format into `out` (stably sorting options by number).
+pub fn encode_packet_into(packet: Packet, mut out: std.bytes.Bytes) fails { CoapError } {
+    packet.header.encode_udp_into(mut out)?
+    encode_options_and_payload_into(
+        packet.options.view_of(),
+        packet.payload.view_of(),
+        packet.header.code.is_empty(),
+        mut out,
+    )?
+}
+
+/// Encode `packet` in canonical RFC 7252 UDP wire format into a newly allocated `Vec<u8>`.
+pub fn encode_packet(packet: Packet) -> Vec<u8> fails { CoapError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + packet.payload.len())
+    encode_packet_into(packet, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `packet` in canonical RFC 7252 UDP wire format, failing if encoded size exceeds `max_size`.
+pub fn encode_packet_with_limit(packet: Packet, max_size: u64) -> Vec<u8> fails { CoapError } {
+    let encoded: Vec<u8> = encode_packet(packet)?
+    if encoded.len() > max_size {
+        fail .PacketTooLarge { size: encoded.len(), limit: max_size }
+    }
+    encoded
+}
+
+/// Convenience method wrapper for `encode_packet(p)`.
+pub fn Packet.encode(p: Packet) -> Vec<u8> fails { CoapError } {
+    encode_packet(p)?
+}
+
+/// Convenience method wrapper for `encode_packet_into(p, mut out)`.
+pub fn Packet.encode_into(p: Packet, mut out: std.bytes.Bytes) fails { CoapError } {
+    encode_packet_into(p, mut out)?
+}

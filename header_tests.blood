@@ -1,0 +1,182 @@
+/// Unit tests for CoAP UDP headers, message types, codes, classes, and inline 8-byte tokens.
+namespace coap_wire
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "message_codes_all_256_and_formatting" {
+    let raw: u32 = 0u32
+    while raw < 256u32 {
+        let code: MessageCode = MessageCode.from_u8(raw.to_u8())
+        let cls: u8 = code.class()
+        let det: u8 = code.detail()
+        assert cls <= 7u8
+        assert det <= 31u8
+        let rebuilt: MessageCode = MessageCode.from_parts(cls, det)?
+        assert rebuilt == code
+        let text: str = code.format()
+        let parsed: MessageCode = MessageCode.parse(text)?
+        assert parsed == code
+        raw += 1u32
+    }
+
+    assert MessageCode.empty().format() == "0.00"
+    assert MessageCode.get().format() == "0.01"
+    assert MessageCode.post().format() == "0.02"
+    assert MessageCode.put().format() == "0.03"
+    assert MessageCode.delete().format() == "0.04"
+    assert MessageCode.fetch().format() == "0.05"
+    assert MessageCode.patch().format() == "0.06"
+    assert MessageCode.ipatch().format() == "0.07"
+    assert MessageCode.created().format() == "2.01"
+    assert MessageCode.content().format() == "2.05"
+    assert MessageCode.continue_code().format() == "2.31"
+    assert MessageCode.not_found().format() == "4.04"
+    assert MessageCode.too_many_requests().format() == "4.29"
+    assert MessageCode.internal_server_error().format() == "5.00"
+    assert MessageCode.proxying_not_supported().format() == "5.05"
+
+    let bad_parts: Result<MessageCode, CoapError> = try MessageCode.from_parts(8u8, 0u8)
+    assert bad_parts is .Err(.InvalidCodeFormat)
+    let bad_detail: Result<MessageCode, CoapError> = try MessageCode.from_parts(2u8, 32u8)
+    assert bad_detail is .Err(.InvalidCodeFormat)
+    let bad_str1: Result<MessageCode, CoapError> = try MessageCode.parse("2.5")
+    assert bad_str1 is .Err(.InvalidCodeFormat)
+    let bad_str2: Result<MessageCode, CoapError> = try MessageCode.parse("8.00")
+    assert bad_str2 is .Err(.InvalidCodeFormat)
+    let bad_str3: Result<MessageCode, CoapError> = try MessageCode.parse("2.32")
+    assert bad_str3 is .Err(.InvalidCodeFormat)
+}
+
+test "header_types_and_version_validation" {
+    let types: [MessageType; 4] = [.Confirmable, .NonConfirmable, .Acknowledgement, .Reset]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let mt: MessageType = types[i]
+        assert MessageType.from_u8(mt.to_u8()) == .Some(mt)
+        let b0: u8 = (1u8 << 6u8) | (mt.to_u8() << 4u8)
+        let wire: [u8; 4] = [b0, 0x01u8, 0x12u8, 0x34u8]
+        let hdr: Header = Header.decode_udp(wire)?
+        assert hdr.version == 1u8
+        assert hdr.msg_type == mt
+        assert hdr.token_len == 0u8
+        assert hdr.code == MessageCode.get()
+        assert hdr.message_id == 0x1234u16
+        i += 1u64
+    }
+    assert MessageType.from_u8(4u8) is .None
+
+    // Reject version 0, 2, 3 per RFC 7252 Section 3
+    let bad_v0: Result<Header, CoapError> = try Header.decode_udp([0x00u8, 0x01u8, 0x00u8, 0x01u8])
+    assert bad_v0 is .Err(.UnsupportedVersion { version: 0u8 })
+    let bad_v2: Result<Header, CoapError> = try Header.decode_udp([0x80u8, 0x01u8, 0x00u8, 0x01u8])
+    assert bad_v2 is .Err(.UnsupportedVersion { version: 2u8 })
+    let bad_v3: Result<Header, CoapError> = try Header.decode_udp([0xC0u8, 0x01u8, 0x00u8, 0x01u8])
+    assert bad_v3 is .Err(.UnsupportedVersion { version: 3u8 })
+}
+
+test "header_token_lengths_0_to_8_and_reject_9_to_15" {
+    let tkl: u8 = 0u8
+    while tkl <= 8u8 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+        buf.push_byte(0x40u8 | tkl)
+        buf.push_byte(0x45u8)
+        buf.push_u16_be(0xBEEFu16)
+        let k: u8 = 0u8
+        while k < tkl {
+            buf.push_byte(0xA0u8 + k)
+            k += 1u8
+        }
+        let hdr: Header = Header.decode_udp(buf.view_of())?
+        assert hdr.token_len == tkl
+        assert hdr.token.len() == tkl.to_u64()
+        let j: u64 = 0u64
+        while j < tkl.to_u64() {
+            assert hdr.token.byte(j) == (0xA0u64 + j).to_u8()
+            j += 1u64
+        }
+        tkl += 1u8
+    }
+
+    // RFC 7252 Section 3: TKL 9..=15 MUST be processed as a message format error
+    let bad_tkl: u8 = 9u8
+    while bad_tkl <= 15u8 {
+        let raw: [u8; 20] = [
+            0x40u8 | bad_tkl, 0x01u8, 0x00u8, 0x01u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        ]
+        let r: Result<Header, CoapError> = try Header.decode_udp(raw)
+        assert r is .Err(.InvalidTokenLength { tkl: _ })
+        let pv: Result<PacketView, CoapError> = try PacketView.parse(raw)
+        assert pv is .Err(.InvalidTokenLength { tkl: _ })
+        bad_tkl += 1u8
+    }
+
+    // Token.from_slice rejects > 8 bytes
+    let too_long: Result<Token, CoapError> = try Token.from_slice([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8])
+    assert too_long is .Err(.InvalidTokenLength { tkl: 9u8 })
+}
+
+test "header_truncated_inputs" {
+    let e0: Result<Header, CoapError> = try Header.decode_udp([])
+    assert e0 is .Err(.TruncatedHeader { len: 0u64, needed: 4u64 })
+    let e3: Result<Header, CoapError> = try Header.decode_udp([0x40u8, 0x01u8, 0x00u8])
+    assert e3 is .Err(.TruncatedHeader { len: 3u64, needed: 4u64 })
+    // Header claims 4-byte token, only 2 bytes follow
+    let et: Result<Header, CoapError> = try Header.decode_udp([0x44u8, 0x01u8, 0x00u8, 0x01u8, 0xAAu8, 0xBBu8])
+    assert et is .Err(.TruncatedToken { tkl: 4u8, remaining: 2u64 })
+}
+
+test "header_encode_slice_and_bytes_parity" {
+    let tok: [u8; 5] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+    let hdr: Header = Header.with_token(.NonConfirmable, MessageCode.post(), 0xCAFEu16, tok)?
+    assert hdr.wire_len() == 9u64
+    assert hdr.token.eq_slice(tok)
+
+    let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdr.encode_udp_into(mut out_b)?
+
+    let out_s: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let n: u64 = hdr.encode_udp_slice(mut out_s, 0u64)?
+    assert n == 9u64
+    assert bytes_eq(out_b.view_of(), out_s[0u64..9u64])
+
+    let decoded: Header = Header.decode_udp(out_b.view_of())?
+    assert decoded == hdr
+
+    // Destination slice too small fails cleanly
+    let tiny: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let small_err: Result<u64, CoapError> = try hdr.encode_udp_slice(mut tiny, 0u64)
+    assert small_err is .Err(.PacketTooLarge { .. })
+}
+
+test "signaling_and_response_classification" {
+    assert MessageCode.empty().is_empty()
+    assert MessageCode.empty().to_class() == .Empty
+    assert MessageCode.get().is_request()
+    assert MessageCode.get().as_request() == .Some(.Get)
+    assert MessageCode.ipatch().as_request() == .Some(.IPatch)
+    assert MessageCode.content().is_response()
+    assert MessageCode.content().is_success()
+    assert !ResponseCode.Content.is_error()
+    assert ResponseCode.BadRequest.is_client_error()
+    assert ResponseCode.BadRequest.is_error()
+    assert ResponseCode.GatewayTimeout.is_server_error()
+    assert ResponseCode.GatewayTimeout.is_error()
+    assert MessageCode.signaling(.Csm).is_signaling()
+    assert MessageCode.signaling(.Ping).as_signaling() == .Some(.Ping)
+    assert MessageCode.signaling(.Abort).format() == "7.05"
+    assert MessageCode.from_u8(0x3Fu8).to_class() == .Reserved(0x3Fu8)
+}

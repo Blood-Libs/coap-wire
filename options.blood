@@ -1,0 +1,1101 @@
+/// CoAP delta-encoded options (RFC 7252), typed option codecs (`uint`, `BlockValue` RFC 7959,
+/// `Observe` RFC 7641, `ContentFormat` IANA registry), and zero-allocation `OptionIter`.
+namespace coap_wire
+
+// ---------------------------------------------------------------------------
+// CoapOption (RFC 7252 / 7641 / 7959 / 7967 / 8613 / 8768 / 9175)
+// ---------------------------------------------------------------------------
+
+/// Official IANA CoAP Option Numbers (24 registered options + `Unknown(u16)`).
+@derive(Copy, Eq, Show)
+pub enum CoapOption {
+    /// Option `1` — If-Match (opaque, 0-8 B, repeatable, critical).
+    IfMatch
+    /// Option `3` — Uri-Host (string, 1-255 B, critical, unsafe).
+    UriHost
+    /// Option `4` — ETag (opaque, 1-8 B, repeatable, elective).
+    ETag
+    /// Option `5` — If-None-Match (empty, 0 B, critical).
+    IfNoneMatch
+    /// Option `6` — Observe (uint, 0-3 B, elective, unsafe, RFC 7641).
+    Observe
+    /// Option `7` — Uri-Port (uint, 0-2 B, critical, unsafe).
+    UriPort
+    /// Option `8` — Location-Path (string, 0-255 B, repeatable, elective).
+    LocationPath
+    /// Option `9` — OSCORE (opaque, 0-255 B, critical, unsafe, RFC 8613).
+    Oscore
+    /// Option `11` — Uri-Path (string, 0-255 B, repeatable, critical, unsafe).
+    UriPath
+    /// Option `12` — Content-Format (uint, 0-2 B, elective).
+    ContentFormat
+    /// Option `14` — Max-Age (uint, 0-4 B, elective, unsafe).
+    MaxAge
+    /// Option `15` — Uri-Query (string, 0-255 B, repeatable, critical, unsafe).
+    UriQuery
+    /// Option `16` — Hop-Limit (uint, 1 B, elective, unsafe, RFC 8768).
+    HopLimit
+    /// Option `17` — Accept (uint, 0-2 B, critical).
+    Accept
+    /// Option `20` — Location-Query (string, 0-255 B, repeatable, elective).
+    LocationQuery
+    /// Option `23` — Block2 (uint, 0-3 B, critical, unsafe, RFC 7959).
+    Block2
+    /// Option `27` — Block1 (uint, 0-3 B, critical, unsafe, RFC 7959).
+    Block1
+    /// Option `28` — Size2 (uint, 0-4 B, elective, no-cache-key, RFC 7959).
+    Size2
+    /// Option `35` — Proxy-Uri (string, 1-1034 B, critical, unsafe).
+    ProxyUri
+    /// Option `39` — Proxy-Scheme (string, 1-255 B, critical, unsafe).
+    ProxyScheme
+    /// Option `60` — Size1 (uint, 0-4 B, elective, no-cache-key).
+    Size1
+    /// Option `252` — Echo (opaque, 1-40 B, elective, no-cache-key, RFC 9175).
+    Echo
+    /// Option `258` — No-Response (uint, 0-1 B, elective, unsafe, RFC 7967).
+    NoResponse
+    /// Option `292` — Request-Tag (opaque, 0-8 B, repeatable, elective, no-cache-key, RFC 9175).
+    RequestTag
+    /// Any other registered or experimental option number.
+    Unknown(u16)
+}
+
+/// Map a wire option number to `CoapOption`.
+@inline
+pub fn CoapOption.from_u16(number: u16) -> CoapOption {
+    match number {
+        1u16 => .IfMatch,
+        3u16 => .UriHost,
+        4u16 => .ETag,
+        5u16 => .IfNoneMatch,
+        6u16 => .Observe,
+        7u16 => .UriPort,
+        8u16 => .LocationPath,
+        9u16 => .Oscore,
+        11u16 => .UriPath,
+        12u16 => .ContentFormat,
+        14u16 => .MaxAge,
+        15u16 => .UriQuery,
+        16u16 => .HopLimit,
+        17u16 => .Accept,
+        20u16 => .LocationQuery,
+        23u16 => .Block2,
+        27u16 => .Block1,
+        28u16 => .Size2,
+        35u16 => .ProxyUri,
+        39u16 => .ProxyScheme,
+        60u16 => .Size1,
+        252u16 => .Echo,
+        258u16 => .NoResponse,
+        292u16 => .RequestTag,
+        _ => .Unknown(number),
+    }
+}
+
+/// Map `CoapOption` back to its canonical wire option number.
+@inline
+pub fn CoapOption.to_u16(opt: CoapOption) -> u16 {
+    match opt {
+        .IfMatch => 1u16,
+        .UriHost => 3u16,
+        .ETag => 4u16,
+        .IfNoneMatch => 5u16,
+        .Observe => 6u16,
+        .UriPort => 7u16,
+        .LocationPath => 8u16,
+        .Oscore => 9u16,
+        .UriPath => 11u16,
+        .ContentFormat => 12u16,
+        .MaxAge => 14u16,
+        .UriQuery => 15u16,
+        .HopLimit => 16u16,
+        .Accept => 17u16,
+        .LocationQuery => 20u16,
+        .Block2 => 23u16,
+        .Block1 => 27u16,
+        .Size2 => 28u16,
+        .ProxyUri => 35u16,
+        .ProxyScheme => 39u16,
+        .Size1 => 60u16,
+        .Echo => 252u16,
+        .NoResponse => 258u16,
+        .RequestTag => 292u16,
+        .Unknown(n) => n,
+    }
+}
+
+/// RFC 7252 Section 5.4.6: Critical bit (LSB `0x01 == 1`).
+@inline(always)
+pub fn CoapOption.is_critical(opt: CoapOption) -> bool {
+    (opt.to_u16() & 1u16) == 1u16
+}
+
+/// RFC 7252 Section 5.4.6: Elective option (`!is_critical`).
+@inline(always)
+pub fn CoapOption.is_elective(opt: CoapOption) -> bool {
+    (opt.to_u16() & 1u16) == 0u16
+}
+
+/// RFC 7252 Section 5.4.6: Unsafe-to-forward bit (`0x02 == 2`).
+@inline(always)
+pub fn CoapOption.is_unsafe_to_forward(opt: CoapOption) -> bool {
+    (opt.to_u16() & 2u16) == 2u16
+}
+
+/// RFC 7252 Section 5.4.6: Safe-to-forward (`!is_unsafe_to_forward`).
+@inline(always)
+pub fn CoapOption.is_safe_to_forward(opt: CoapOption) -> bool {
+    (opt.to_u16() & 2u16) == 0u16
+}
+
+/// RFC 7252 Section 5.4.6: NoCacheKey bit pattern (`(num & 0x1E) == 0x1C`, only meaningful when safe).
+@inline(always)
+pub fn CoapOption.is_no_cache_key(opt: CoapOption) -> bool {
+    (opt.to_u16() & 0x1Eu16) == 0x1Cu16
+}
+
+/// True iff this option is repeatable per RFC 7252 / RFC 9175.
+@inline
+pub fn CoapOption.is_repeatable(opt: CoapOption) -> bool {
+    match opt {
+        .IfMatch | .ETag | .LocationPath | .UriPath | .UriQuery | .LocationQuery | .RequestTag => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact Big-Endian Unsigned Integer Option Values (RFC 7252 Section 3.2)
+// ---------------------------------------------------------------------------
+
+/// Decode a compact big-endian CoAP `uint` (`0..=2` bytes) into `u16`.
+@inline
+pub fn decode_uint16(bytes: [u8]) -> u16 fails { CoapError } {
+    let n: u64 = bytes.len()
+    if n > 2u64 {
+        fail .InvalidUintLength { len: n, max_bytes: 2u64 }
+    }
+    if n == 0u64 {
+        0u16
+    } else if n == 1u64 {
+        bytes[0u64].to_u16()
+    } else {
+        (bytes[0u64].to_u16() << 8u16) | bytes[1u64].to_u16()
+    }
+}
+
+/// Decode a compact big-endian CoAP `uint` (`0..=4` bytes) into `u32`.
+@inline
+pub fn decode_uint32(bytes: [u8]) -> u32 fails { CoapError } {
+    let n: u64 = bytes.len()
+    if n > 4u64 {
+        fail .InvalidUintLength { len: n, max_bytes: 4u64 }
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        acc = (acc << 8u32) | bytes[i].to_u32()
+        i += 1u64
+    }
+    acc
+}
+
+/// Decode a compact big-endian CoAP `uint` (`0..=8` bytes) into `u64`.
+@inline
+pub fn decode_uint64(bytes: [u8]) -> u64 fails { CoapError } {
+    let n: u64 = bytes.len()
+    if n > 8u64 {
+        fail .InvalidUintLength { len: n, max_bytes: 8u64 }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        acc = (acc << 8u64) | bytes[i].to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+/// Minimal byte width (`0..=4`) needed to represent `v` as a RFC 7252 compact big-endian `uint`.
+@inline(always)
+pub fn uint32_wire_len(v: u32) -> u8 {
+    if v == 0u32 {
+        0u8
+    } else if v <= 0xFFu32 {
+        1u8
+    } else if v <= 0xFFFFu32 {
+        2u8
+    } else if v <= 0x00FF_FFFFu32 {
+        3u8
+    } else {
+        4u8
+    }
+}
+
+/// Encode a `u32` into a stack `[u8; 4]` with zero leading zero bytes; returns `(buf, len)`.
+@inline
+pub fn encode_uint32_buf(v: u32) -> ([u8; 4], u8) {
+    let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    if v == 0u32 {
+        (out, 0u8)
+    } else if v <= 0xFFu32 {
+        out[0u64] = v.to_u8()
+        (out, 1u8)
+    } else if v <= 0xFFFFu32 {
+        out[0u64] = (v >> 8u32).to_u8()
+        out[1u64] = (v & 0xFFu32).to_u8()
+        (out, 2u8)
+    } else if v <= 0x00FF_FFFFu32 {
+        out[0u64] = (v >> 16u32).to_u8()
+        out[1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+        out[2u64] = (v & 0xFFu32).to_u8()
+        (out, 3u8)
+    } else {
+        out[0u64] = (v >> 24u32).to_u8()
+        out[1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+        out[2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+        out[3u64] = (v & 0xFFu32).to_u8()
+        (out, 4u8)
+    }
+}
+
+/// Append `v` as a minimal RFC 7252 compact big-endian `uint` (`0..=4` bytes) into `out`.
+@inline
+pub fn encode_uint32_into(v: u32, mut out: std.bytes.Bytes) {
+    let (buf, len): ([u8; 4], u8) = encode_uint32_buf(v)
+    let i: u64 = 0u64
+    let n: u64 = len.to_u64()
+    while i < n {
+        out.push_byte(buf[i])
+        i += 1u64
+    }
+}
+
+/// Encode `v: u32` as a minimal RFC 7252 compact big-endian `Vec<u8>` (no leading zeros).
+pub fn encode_uint32(v: u32) -> Vec<u8> {
+    let (buf, len): ([u8; 4], u8) = encode_uint32_buf(v)
+    let n: u64 = len.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(buf[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Encode `v: u16` as a minimal RFC 7252 compact big-endian `Vec<u8>` (no leading zeros).
+@inline
+pub fn encode_uint16(v: u16) -> Vec<u8> {
+    encode_uint32(v.to_u32())
+}
+
+/// Encode `v: u64` as a minimal RFC 7252 compact big-endian `Vec<u8>` (no leading zeros).
+pub fn encode_uint64(v: u64) -> Vec<u8> {
+    if v == 0u64 {
+        return []
+    }
+    let tmp: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let len: u64 = 0u64
+    let cur: u64 = v
+    while cur > 0u64 {
+        tmp[len] = (cur & 0xFFu64).to_u8()
+        cur = cur >> 8u64
+        len += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push(tmp[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// BlockValue (RFC 7959 Block1 / Block2 Options)
+// ---------------------------------------------------------------------------
+
+/// Maximum 20-bit block number in RFC 7959 (`2^20 - 1 = 1_048_575`).
+pub const MAX_BLOCK_NUM: u32 = 0x000F_FFFFu32
+
+/// Maximum valid `szx` exponent in RFC 7959 (`6` -> `1024` bytes; `7` is reserved).
+pub const MAX_BLOCK_SZX: u8 = 6u8
+
+/// Decoded RFC 7959 Block1 / Block2 option value (`num`, `more`, `szx`).
+@derive(Copy, Eq, Show)
+pub struct BlockValue {
+    /// Block sequence number (`0..=1_048_575`, 20-bit unsigned).
+    pub num: u32
+    /// More-blocks flag (`M` bit).
+    pub more: bool
+    /// Block size exponent (`0..=6` -> `16..=1024` bytes; `7` is reserved).
+    pub szx: u8
+}
+
+/// Construct a validated `BlockValue` (`num <= 0xFFFFF`, `szx <= 6`).
+@inline
+pub fn BlockValue.new(num: u32, more: bool, szx: u8) -> BlockValue fails { CoapError } {
+    if num > MAX_BLOCK_NUM {
+        fail .InvalidBlockNum { num }
+    }
+    if szx > MAX_BLOCK_SZX {
+        fail .InvalidBlockSzx { szx }
+    }
+    BlockValue { num, more, szx }
+}
+
+/// Construct a `BlockValue` from an exact RFC 7959 power-of-2 block size (`16..=1024`).
+pub fn BlockValue.from_size(num: u32, more: bool, size: u32) -> BlockValue fails { CoapError } {
+    let szx: u8 = match size {
+        16u32 => 0u8,
+        32u32 => 1u8,
+        64u32 => 2u8,
+        128u32 => 3u8,
+        256u32 => 4u8,
+        512u32 => 5u8,
+        1024u32 => 6u8,
+        _ => fail .InvalidBlockSize { size },
+    }
+    BlockValue.new(num, more, szx)?
+}
+
+/// Construct a `BlockValue` picking the largest power-of-2 block size `<= max_size` in `16..=1024`.
+pub fn BlockValue.from_max_size(num: u32, more: bool, max_size: u32) -> BlockValue fails { CoapError } {
+    if max_size < 16u32 {
+        fail .InvalidBlockSize { size: max_size }
+    }
+    let szx: u8 = if max_size >= 1024u32 {
+        6u8
+    } else if max_size >= 512u32 {
+        5u8
+    } else if max_size >= 256u32 {
+        4u8
+    } else if max_size >= 128u32 {
+        3u8
+    } else if max_size >= 64u32 {
+        2u8
+    } else if max_size >= 32u32 {
+        1u8
+    } else {
+        0u8
+    }
+    BlockValue.new(num, more, szx)?
+}
+
+/// Block size in bytes (`16 << szx`, in `16..=1024`).
+@inline(always)
+pub fn BlockValue.block_size(b: BlockValue) -> u32 {
+    16u32 << b.szx.to_u32()
+}
+
+/// Byte offset of this block within the complete resource representation (`num * block_size`).
+@inline(always)
+pub fn BlockValue.byte_offset(b: BlockValue) -> u64 {
+    b.num.to_u64() * b.block_size().to_u64()
+}
+
+/// Pack `BlockValue` into its raw 24-bit unsigned integer (`(num << 4) | (more << 3) | szx`).
+@inline(always)
+pub fn BlockValue.to_raw_uint(b: BlockValue) -> u32 {
+    (b.num << 4u32) | (if b.more { 8u32 } else { 0u32 }) | (b.szx.to_u32() & 7u32)
+}
+
+/// Decode an RFC 7959 Block1/Block2 option value (`0..=3` bytes) without heap allocation.
+@inline
+pub fn BlockValue.decode(bytes: [u8]) -> BlockValue fails { CoapError } {
+    let n: u64 = bytes.len()
+    if n > 3u64 {
+        fail .InvalidUintLength { len: n, max_bytes: 3u64 }
+    }
+    let raw: u32 = decode_uint32(bytes)?
+    let szx: u8 = (raw & 7u32).to_u8()
+    if szx > MAX_BLOCK_SZX {
+        fail .InvalidBlockSzx { szx }
+    }
+    let more: bool = ((raw >> 3u32) & 1u32) != 0u32
+    let num: u32 = raw >> 4u32
+    BlockValue { num, more, szx }
+}
+
+/// Encode `BlockValue` into a stack `[u8; 4]` (0..=3 bytes, no leading zeros).
+@inline
+pub fn BlockValue.encode_buf(b: BlockValue) -> ([u8; 4], u8) {
+    encode_uint32_buf(b.to_raw_uint())
+}
+
+/// Encode `BlockValue` as a compact big-endian `Vec<u8>` (`0..=3` bytes).
+pub fn BlockValue.encode(b: BlockValue) -> Vec<u8> {
+    encode_uint32(b.to_raw_uint())
+}
+
+// ---------------------------------------------------------------------------
+// Observe Helpers (RFC 7641)
+// ---------------------------------------------------------------------------
+
+/// Maximum 24-bit Observe option sequence number (`2^24 - 1 = 16_777_215`).
+pub const MAX_OBSERVE_SEQ: u32 = 0x00FF_FFFFu32
+
+/// Request-side Observe registration flag (`0` = Register, `1` = Deregister, RFC 7641 Section 2).
+@derive(Copy, Eq, Show)
+pub enum ObserveAction {
+    Register
+    Deregister
+}
+
+/// Decode an `ObserveAction` from a raw request Observe integer (`0` or `1`).
+@inline
+pub fn ObserveAction.from_u32(v: u32) -> ObserveAction fails { CoapError } {
+    match v {
+        0u32 => .Register,
+        1u32 => .Deregister,
+        _ => fail .InvalidObserveValue { value: v },
+    }
+}
+
+/// Encode an `ObserveAction` to its integer wire value (`0` or `1`).
+@inline(always)
+pub fn ObserveAction.to_u32(a: ObserveAction) -> u32 {
+    match a {
+        .Register => 0u32,
+        .Deregister => 1u32,
+    }
+}
+
+/// Decode a 24-bit Observe option value (`0..=3` bytes) per RFC 7641 Section 2.
+@inline
+pub fn decode_observe(bytes: [u8]) -> u32 fails { CoapError } {
+    let n: u64 = bytes.len()
+    if n > 3u64 {
+        fail .InvalidUintLength { len: n, max_bytes: 3u64 }
+    }
+    decode_uint32(bytes)?
+}
+
+/// Encode a 24-bit Observe sequence number (`0..=0x00FF_FFFF`) as minimal big-endian bytes.
+pub fn encode_observe(seq: u32) -> Vec<u8> fails { CoapError } {
+    if seq > MAX_OBSERVE_SEQ {
+        fail .InvalidObserveValue { value: seq }
+    }
+    encode_uint32(seq)
+}
+
+/// RFC 7641 Section 3.4: 24-bit serial number comparison — true iff notification `v2` is fresher than `v1`.
+@inline(always)
+pub fn observe_is_newer(v1: u32, v2: u32) -> bool {
+    let a: u32 = v1 & MAX_OBSERVE_SEQ
+    let b: u32 = v2 & MAX_OBSERVE_SEQ
+    (a < b && (b - a) < 8_388_608u32) || (a > b && (a - b) > 8_388_608u32)
+}
+
+// ---------------------------------------------------------------------------
+// ContentFormat (IANA CoAP Content-Formats Registry)
+// ---------------------------------------------------------------------------
+
+/// IANA CoAP Content-Formats (`Content-Format` option 12 and `Accept` option 17).
+@derive(Copy, Eq, Show)
+pub enum ContentFormat {
+    /// `0` — `text/plain; charset=utf-8`
+    TextPlain
+    /// `16` — `application/cose; cose-type="cose-encrypt0"`
+    ApplicationCoseEncrypt0
+    /// `17` — `application/cose; cose-type="cose-mac0"`
+    ApplicationCoseMac0
+    /// `18` — `application/cose; cose-type="cose-sign1"`
+    ApplicationCoseSign1
+    /// `19` — `application/ace+cbor`
+    ApplicationAceCbor
+    /// `21` — `image/gif`
+    ImageGif
+    /// `22` — `image/jpeg`
+    ImageJpeg
+    /// `23` — `image/png`
+    ImagePng
+    /// `40` — `application/link-format`
+    ApplicationLinkFormat
+    /// `41` — `application/xml`
+    ApplicationXml
+    /// `42` — `application/octet-stream`
+    ApplicationOctetStream
+    /// `47` — `application/exi`
+    ApplicationExi
+    /// `50` — `application/json`
+    ApplicationJson
+    /// `51` — `application/json-patch+json`
+    ApplicationJsonPatchJson
+    /// `52` — `application/merge-patch+json`
+    ApplicationMergePatchJson
+    /// `60` — `application/cbor`
+    ApplicationCbor
+    /// `61` — `application/cwt`
+    ApplicationCwt
+    /// `62` — `application/multipart-core`
+    ApplicationMultipartCore
+    /// `63` — `application/cbor-seq`
+    ApplicationCborSeq
+    /// `96` — `application/cose; cose-type="cose-encrypt"`
+    ApplicationCoseEncrypt
+    /// `97` — `application/cose; cose-type="cose-mac"`
+    ApplicationCoseMac
+    /// `98` — `application/cose; cose-type="cose-sign"`
+    ApplicationCoseSign
+    /// `101` — `application/cose-key`
+    ApplicationCoseKey
+    /// `102` — `application/cose-key-set`
+    ApplicationCoseKeySet
+    /// `110` — `application/senml+json`
+    ApplicationSenmlJson
+    /// `111` — `application/sensml+json`
+    ApplicationSensmlJson
+    /// `112` — `application/senml+cbor`
+    ApplicationSenmlCbor
+    /// `113` — `application/sensml+cbor`
+    ApplicationSensmlCbor
+    /// `114` — `application/senml-exi`
+    ApplicationSenmlExi
+    /// `115` — `application/sensml-exi`
+    ApplicationSensmlExi
+    /// `140` — `application/yang-data+cbor; id=sid`
+    ApplicationYangDataCborSid
+    /// `256` — `application/coap-group+json`
+    ApplicationCoapGroupJson
+    /// `271` — `application/dots+cbor`
+    ApplicationDotsCbor
+    /// `272` — `application/missing-blocks+cbor-seq`
+    ApplicationMissingBlocksCborSeq
+    /// `310` — `application/senml+xml`
+    ApplicationSenmlXml
+    /// `311` — `application/sensml+xml`
+    ApplicationSensmlXml
+    /// `432` — `application/td+json`
+    ApplicationTdJson
+    /// `10000` — `application/vnd.ocf+cbor`
+    ApplicationVndOcfCbor
+    /// `10001` — `application/oscore`
+    ApplicationOscore
+    /// `10002` — `application/javascript`
+    ApplicationJavascript
+    /// `11050` — `application/json` (deflate)
+    ApplicationJsonDeflate
+    /// `11060` — `application/cbor` (deflate)
+    ApplicationCborDeflate
+    /// `11542` — `application/vnd.oma.lwm2m+tlv`
+    ApplicationVndOmaLwm2mTlv
+    /// `11543` — `application/vnd.oma.lwm2m+json`
+    ApplicationVndOmaLwm2mJson
+    /// `11544` — `application/vnd.oma.lwm2m+cbor`
+    ApplicationVndOmaLwm2mCbor
+    /// `20000` — `text/css`
+    TextCss
+    /// `30000` — `image/svg+xml`
+    ImageSvgXml
+    /// Unregistered or custom numeric Content-Format ID.
+    Unknown(u16)
+}
+
+/// Map a 16-bit IANA Content-Format ID to `ContentFormat` (never fails; unknown IDs become `.Unknown(raw)`).
+pub fn ContentFormat.from_u16(raw: u16) -> ContentFormat {
+    match raw {
+        0u16 => .TextPlain,
+        16u16 => .ApplicationCoseEncrypt0,
+        17u16 => .ApplicationCoseMac0,
+        18u16 => .ApplicationCoseSign1,
+        19u16 => .ApplicationAceCbor,
+        21u16 => .ImageGif,
+        22u16 => .ImageJpeg,
+        23u16 => .ImagePng,
+        40u16 => .ApplicationLinkFormat,
+        41u16 => .ApplicationXml,
+        42u16 => .ApplicationOctetStream,
+        47u16 => .ApplicationExi,
+        50u16 => .ApplicationJson,
+        51u16 => .ApplicationJsonPatchJson,
+        52u16 => .ApplicationMergePatchJson,
+        60u16 => .ApplicationCbor,
+        61u16 => .ApplicationCwt,
+        62u16 => .ApplicationMultipartCore,
+        63u16 => .ApplicationCborSeq,
+        96u16 => .ApplicationCoseEncrypt,
+        97u16 => .ApplicationCoseMac,
+        98u16 => .ApplicationCoseSign,
+        101u16 => .ApplicationCoseKey,
+        102u16 => .ApplicationCoseKeySet,
+        110u16 => .ApplicationSenmlJson,
+        111u16 => .ApplicationSensmlJson,
+        112u16 => .ApplicationSenmlCbor,
+        113u16 => .ApplicationSensmlCbor,
+        114u16 => .ApplicationSenmlExi,
+        115u16 => .ApplicationSensmlExi,
+        140u16 => .ApplicationYangDataCborSid,
+        256u16 => .ApplicationCoapGroupJson,
+        271u16 => .ApplicationDotsCbor,
+        272u16 => .ApplicationMissingBlocksCborSeq,
+        310u16 => .ApplicationSenmlXml,
+        311u16 => .ApplicationSensmlXml,
+        432u16 => .ApplicationTdJson,
+        10000u16 => .ApplicationVndOcfCbor,
+        10001u16 => .ApplicationOscore,
+        10002u16 => .ApplicationJavascript,
+        11050u16 => .ApplicationJsonDeflate,
+        11060u16 => .ApplicationCborDeflate,
+        11542u16 => .ApplicationVndOmaLwm2mTlv,
+        11543u16 => .ApplicationVndOmaLwm2mJson,
+        11544u16 => .ApplicationVndOmaLwm2mCbor,
+        20000u16 => .TextCss,
+        30000u16 => .ImageSvgXml,
+        _ => .Unknown(raw),
+    }
+}
+
+/// Strict lookup: fails with `InvalidContentFormat` if `raw` is not in the known registry table.
+pub fn ContentFormat.from_u16_known(raw: u16) -> ContentFormat fails { CoapError } {
+    let cf: ContentFormat = ContentFormat.from_u16(raw)
+    if cf is .Unknown(_) {
+        fail .InvalidContentFormat { raw }
+    }
+    cf
+}
+
+/// Convert `ContentFormat` back to its 16-bit IANA Content-Format number.
+pub fn ContentFormat.to_u16(cf: ContentFormat) -> u16 {
+    match cf {
+        .TextPlain => 0u16,
+        .ApplicationCoseEncrypt0 => 16u16,
+        .ApplicationCoseMac0 => 17u16,
+        .ApplicationCoseSign1 => 18u16,
+        .ApplicationAceCbor => 19u16,
+        .ImageGif => 21u16,
+        .ImageJpeg => 22u16,
+        .ImagePng => 23u16,
+        .ApplicationLinkFormat => 40u16,
+        .ApplicationXml => 41u16,
+        .ApplicationOctetStream => 42u16,
+        .ApplicationExi => 47u16,
+        .ApplicationJson => 50u16,
+        .ApplicationJsonPatchJson => 51u16,
+        .ApplicationMergePatchJson => 52u16,
+        .ApplicationCbor => 60u16,
+        .ApplicationCwt => 61u16,
+        .ApplicationMultipartCore => 62u16,
+        .ApplicationCborSeq => 63u16,
+        .ApplicationCoseEncrypt => 96u16,
+        .ApplicationCoseMac => 97u16,
+        .ApplicationCoseSign => 98u16,
+        .ApplicationCoseKey => 101u16,
+        .ApplicationCoseKeySet => 102u16,
+        .ApplicationSenmlJson => 110u16,
+        .ApplicationSensmlJson => 111u16,
+        .ApplicationSenmlCbor => 112u16,
+        .ApplicationSensmlCbor => 113u16,
+        .ApplicationSenmlExi => 114u16,
+        .ApplicationSensmlExi => 115u16,
+        .ApplicationYangDataCborSid => 140u16,
+        .ApplicationCoapGroupJson => 256u16,
+        .ApplicationDotsCbor => 271u16,
+        .ApplicationMissingBlocksCborSeq => 272u16,
+        .ApplicationSenmlXml => 310u16,
+        .ApplicationSensmlXml => 311u16,
+        .ApplicationTdJson => 432u16,
+        .ApplicationVndOcfCbor => 10000u16,
+        .ApplicationOscore => 10001u16,
+        .ApplicationJavascript => 10002u16,
+        .ApplicationJsonDeflate => 11050u16,
+        .ApplicationCborDeflate => 11060u16,
+        .ApplicationVndOmaLwm2mTlv => 11542u16,
+        .ApplicationVndOmaLwm2mJson => 11543u16,
+        .ApplicationVndOmaLwm2mCbor => 11544u16,
+        .TextCss => 20000u16,
+        .ImageSvgXml => 30000u16,
+        .Unknown(n) => n,
+    }
+}
+
+/// Decode a `Content-Format` option value (`0..=2` bytes) into `ContentFormat`.
+@inline
+pub fn ContentFormat.decode(bytes: [u8]) -> ContentFormat fails { CoapError } {
+    let raw: u16 = decode_uint16(bytes)?
+    ContentFormat.from_u16(raw)
+}
+
+/// Encode a `ContentFormat` as a minimal RFC 7252 compact big-endian `Vec<u8>` (`0..=2` bytes).
+@inline
+pub fn ContentFormat.encode(cf: ContentFormat) -> Vec<u8> {
+    encode_uint16(cf.to_u16())
+}
+
+// ---------------------------------------------------------------------------
+// Delta-Encoded Option View & Zero-Alloc OptionIter (RFC 7252 Section 3.1)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single decoded CoAP option borrowing directly from the packet slice.
+@derive(Copy)
+pub struct OptionView {
+    /// Absolute CoAP option number (`0..=65535`).
+    pub number: u16
+    /// Byte offset of `value` inside the backing buffer passed to `OptionIter`.
+    pub value_start: u64
+    /// Raw option value bytes borrowed from the packet buffer.
+    pub value: [u8]
+}
+
+/// Classify this option's number into `CoapOption`.
+@inline(always)
+pub fn OptionView.option(o: OptionView) -> CoapOption {
+    CoapOption.from_u16(o.number)
+}
+
+/// Decode this option's value as a compact `u32`.
+@inline(always)
+pub fn OptionView.as_uint32(o: OptionView) -> u32 fails { CoapError } {
+    decode_uint32(o.value)?
+}
+
+/// Decode this option's value as a compact `u16`.
+@inline(always)
+pub fn OptionView.as_uint16(o: OptionView) -> u16 fails { CoapError } {
+    decode_uint16(o.value)?
+}
+
+/// Validate and copy this option's UTF-8 string value.
+pub fn OptionView.as_str(o: OptionView) -> str fails { CoapError } {
+    std.text.from_utf8_slice(o.value) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: 0u64 },
+    }
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over delta-encoded CoAP options in a byte slice.
+///
+/// Stops cleanly at `end` or at the `0xFF` payload marker.
+@derive(Copy)
+pub struct OptionIter {
+    priv data: [u8]
+    priv pos: u64
+    priv end: u64
+    priv last_number: u16
+    priv done: bool
+}
+
+/// Create an `OptionIter` over an options region (or options + `0xFF` + payload tail).
+@inline(always)
+pub fn OptionIter.new(data: [u8]) -> OptionIter {
+    OptionIter {
+        data,
+        pos: 0u64,
+        end: data.len(),
+        last_number: 0u16,
+        done: false,
+    }
+}
+
+/// Create an `OptionIter` bounded to `data[start..end]`.
+@inline(always)
+pub fn OptionIter.range(data: [u8], start: u64, end: u64) -> OptionIter {
+    OptionIter {
+        data,
+        pos: start,
+        end,
+        last_number: 0u16,
+        done: false,
+    }
+}
+
+/// Current byte offset inside the underlying buffer.
+@inline(always)
+pub fn OptionIter.pos(it: OptionIter) -> u64 {
+    it.pos
+}
+
+/// Last decoded option number (`0` before the first option).
+@inline(always)
+pub fn OptionIter.last_number(it: OptionIter) -> u16 {
+    it.last_number
+}
+
+/// Decode the next option, or `.None` at end-of-options / `0xFF` payload marker.
+@inline
+pub fn OptionIter.next(mut it: OptionIter) -> Option<OptionView> fails { CoapError } {
+    if it.done || it.pos >= it.end {
+        it.done = true
+        return .None
+    }
+    let start_pos: u64 = it.pos
+    let b0: u8 = it.data[start_pos]
+    if b0 == PAYLOAD_MARKER {
+        it.done = true
+        return .None
+    }
+    let p: u64 = start_pos + 1u64
+    let delta_nib: u8 = (b0 >> 4u8) & 0x0Fu8
+    let len_nib: u8 = b0 & 0x0Fu8
+
+    // Extended Option Delta (RFC 7252 Section 3.1)
+    let delta: u32 = if delta_nib <= 12u8 {
+        delta_nib.to_u32()
+    } else if delta_nib == 13u8 {
+        if p >= it.end {
+            fail .TruncatedOption { offset: p, needed: 1u64 }
+        }
+        let ext1: u32 = it.data[p].to_u32() + 13u32
+        p += 1u64
+        ext1
+    } else if delta_nib == 14u8 {
+        if it.end - p < 2u64 {
+            fail .TruncatedOption { offset: p, needed: 2u64 }
+        }
+        let ext2: u32 = std.bytes.load_u16_be(it.data, p).to_u32() + 269u32
+        if ext2 > 65535u32 {
+            fail .OptionDeltaOverflow { offset: start_pos }
+        }
+        p += 2u64
+        ext2
+    } else {
+        fail .ReservedOptionDelta { offset: start_pos }
+    }
+
+    // Extended Option Length (RFC 7252 Section 3.1)
+    let opt_len: u64 = if len_nib <= 12u8 {
+        len_nib.to_u64()
+    } else if len_nib == 13u8 {
+        if p >= it.end {
+            fail .TruncatedOption { offset: p, needed: 1u64 }
+        }
+        let l1: u64 = it.data[p].to_u64() + 13u64
+        p += 1u64
+        l1
+    } else if len_nib == 14u8 {
+        if it.end - p < 2u64 {
+            fail .TruncatedOption { offset: p, needed: 2u64 }
+        }
+        let l2: u64 = std.bytes.load_u16_be(it.data, p).to_u64() + 269u64
+        p += 2u64
+        l2
+    } else {
+        fail .ReservedOptionLength { offset: start_pos }
+    }
+
+    let next_num_u32: u32 = it.last_number.to_u32() + delta
+    if next_num_u32 > 65535u32 {
+        fail .OptionDeltaOverflow { offset: start_pos }
+    }
+    let next_num: u16 = next_num_u32.to_u16()
+
+    if it.end - p < opt_len {
+        fail .TruncatedOption { offset: p, needed: opt_len }
+    }
+    let val_end: u64 = p + opt_len
+    let value: [u8] = it.data[p..val_end]
+    it.last_number = next_num
+    it.pos = val_end
+    .Some(OptionView { number: next_num, value_start: p, value })
+}
+
+// ---------------------------------------------------------------------------
+// Option Region Scanner & Canonical Option Header Encoders
+// ---------------------------------------------------------------------------
+
+/// Scan result produced by validating an options + optional payload region in one pass.
+@derive(Copy, Eq, Show)
+pub struct OptionsScan {
+    pub options_end: u64
+    pub payload_start: u64
+    pub payload_len: u64
+    pub option_count: u32
+}
+
+/// Validate delta-encoded options and optional `0xFF` + non-empty payload in `buf[start..end]`.
+///
+/// Strictly enforces RFC 7252 Section 3:
+/// - Rejects reserved nibbles `15` outside `0xFF`
+/// - Rejects delta / option-number overflow past `65535`
+/// - Rejects truncated extended headers or option values
+/// - Rejects `0xFF` followed by a zero-length payload (`EmptyPayloadAfterMarker`)
+@inline
+pub fn scan_options_and_payload(buf: [u8], start: u64, end: u64) -> OptionsScan fails { CoapError } {
+    let p: u64 = start
+    let last_num: u32 = 0u32
+    let count: u32 = 0u32
+    while p < end {
+        let start_pos: u64 = p
+        let b0: u8 = buf[p]
+        if b0 == PAYLOAD_MARKER {
+            let pay_start: u64 = p + 1u64
+            if pay_start >= end {
+                fail .EmptyPayloadAfterMarker { offset: start_pos }
+            }
+            return OptionsScan {
+                options_end: start_pos,
+                payload_start: pay_start,
+                payload_len: end - pay_start,
+                option_count: count,
+            }
+        }
+        p += 1u64
+        let delta_nib: u8 = (b0 >> 4u8) & 0x0Fu8
+        let len_nib: u8 = b0 & 0x0Fu8
+
+        let delta: u32 = if delta_nib <= 12u8 {
+            delta_nib.to_u32()
+        } else if delta_nib == 13u8 {
+            if p >= end {
+                fail .TruncatedOption { offset: p, needed: 1u64 }
+            }
+            let d1: u32 = buf[p].to_u32() + 13u32
+            p += 1u64
+            d1
+        } else if delta_nib == 14u8 {
+            if end - p < 2u64 {
+                fail .TruncatedOption { offset: p, needed: 2u64 }
+            }
+            let d2: u32 = std.bytes.load_u16_be(buf, p).to_u32() + 269u32
+            if d2 > 65535u32 {
+                fail .OptionDeltaOverflow { offset: start_pos }
+            }
+            p += 2u64
+            d2
+        } else {
+            fail .ReservedOptionDelta { offset: start_pos }
+        }
+
+        let opt_len: u64 = if len_nib <= 12u8 {
+            len_nib.to_u64()
+        } else if len_nib == 13u8 {
+            if p >= end {
+                fail .TruncatedOption { offset: p, needed: 1u64 }
+            }
+            let l1: u64 = buf[p].to_u64() + 13u64
+            p += 1u64
+            l1
+        } else if len_nib == 14u8 {
+            if end - p < 2u64 {
+                fail .TruncatedOption { offset: p, needed: 2u64 }
+            }
+            let l2: u64 = std.bytes.load_u16_be(buf, p).to_u64() + 269u64
+            p += 2u64
+            l2
+        } else {
+            fail .ReservedOptionLength { offset: start_pos }
+        }
+
+        last_num += delta
+        if last_num > 65535u32 {
+            fail .OptionDeltaOverflow { offset: start_pos }
+        }
+        if end - p < opt_len {
+            fail .TruncatedOption { offset: p, needed: opt_len }
+        }
+        p += opt_len
+        count += 1u32
+    }
+    OptionsScan {
+        options_end: end,
+        payload_start: end,
+        payload_len: 0u64,
+        option_count: count,
+    }
+}
+
+/// Compute exact wire byte length (`1..=5`) of an option header for `(delta, value_len)`.
+@inline(always)
+pub fn option_header_len(delta: u16, value_len: u64) -> u64 {
+    let d_extra: u64 = if delta <= 12u16 {
+        0u64
+    } else if delta < 269u16 {
+        1u64
+    } else {
+        2u64
+    }
+    let l_extra: u64 = if value_len <= 12u64 {
+        0u64
+    } else if value_len < 269u64 {
+        1u64
+    } else {
+        2u64
+    }
+    1u64 + d_extra + l_extra
+}
+
+/// Append a canonical RFC 7252 option header for `(delta, value_len)` into `out`.
+@inline
+pub fn encode_option_header_into(delta: u16, value_len: u64, mut out: std.bytes.Bytes) fails { CoapError } {
+    if value_len > MAX_OPTION_VALUE_LEN {
+        fail .OptionValueTooLong { len: value_len, max: MAX_OPTION_VALUE_LEN }
+    }
+    let d_nib: u8 = if delta <= 12u16 {
+        delta.to_u8()
+    } else if delta < 269u16 {
+        13u8
+    } else {
+        14u8
+    }
+    let l_nib: u8 = if value_len <= 12u64 {
+        value_len.to_u8()
+    } else if value_len < 269u64 {
+        13u8
+    } else {
+        14u8
+    }
+    out.push_byte((d_nib << 4u8) | l_nib)
+    if delta > 12u16 && delta < 269u16 {
+        out.push_byte((delta - 13u16).to_u8())
+    } else if delta >= 269u16 {
+        out.push_u16_be(delta - 269u16)
+    }
+    if value_len > 12u64 && value_len < 269u64 {
+        out.push_byte((value_len - 13u64).to_u8())
+    } else if value_len >= 269u64 {
+        out.push_u16_be((value_len - 269u64).to_u16())
+    }
+}
+
+/// Encode a canonical RFC 7252 option header into `dst[at..]` and return the new offset.
+@inline
+pub fn encode_option_header_slice(
+    delta: u16,
+    value_len: u64,
+    mut dst: [u8],
+    at: u64,
+) -> u64 fails { CoapError } {
+    if value_len > MAX_OPTION_VALUE_LEN {
+        fail .OptionValueTooLong { len: value_len, max: MAX_OPTION_VALUE_LEN }
+    }
+    let hdr_len: u64 = option_header_len(delta, value_len)
+    if dst.len() < at || dst.len() - at < hdr_len {
+        fail .PacketTooLarge { size: at + hdr_len, limit: dst.len() }
+    }
+    let d_nib: u8 = if delta <= 12u16 {
+        delta.to_u8()
+    } else if delta < 269u16 {
+        13u8
+    } else {
+        14u8
+    }
+    let l_nib: u8 = if value_len <= 12u64 {
+        value_len.to_u8()
+    } else if value_len < 269u64 {
+        13u8
+    } else {
+        14u8
+    }
+    let p: u64 = at
+    dst[p] = (d_nib << 4u8) | l_nib
+    p += 1u64
+    if delta > 12u16 && delta < 269u16 {
+        dst[p] = (delta - 13u16).to_u8()
+        p += 1u64
+    } else if delta >= 269u16 {
+        let ext: u16 = delta - 269u16
+        dst[p] = (ext >> 8u16).to_u8()
+        dst[p + 1u64] = (ext & 0xFFu16).to_u8()
+        p += 2u64
+    }
+    if value_len > 12u64 && value_len < 269u64 {
+        dst[p] = (value_len - 13u64).to_u8()
+        p += 1u64
+    } else if value_len >= 269u64 {
+        let ext_l: u16 = (value_len - 269u64).to_u16()
+        dst[p] = (ext_l >> 8u16).to_u8()
+        dst[p + 1u64] = (ext_l & 0xFFu16).to_u8()
+        p += 2u64
+    }
+    p
+}

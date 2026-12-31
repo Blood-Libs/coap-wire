@@ -1,0 +1,293 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` round-trip property tests,
+/// and zero-trap fuzzing across UDP, TCP/WS, and Link-Format parsers.
+namespace coap_wire
+
+priv fn prop_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_udp_parse_and_reencode(wire: [u8], mut scratch: [u8]) -> u64 fails { CoapError } {
+    let view: PacketView = PacketView.parse(wire)?
+    let acc: u64 = view.header.message_id.to_u64() + view.header.code.raw.to_u64()
+    let tok: [u8] = view.token()
+    let i: u64 = 0u64
+    while i < tok.len() {
+        acc += tok[i].to_u64()
+        i += 1u64
+    }
+    let it: OptionIter = view.options()
+    loop {
+        match it.next()? {
+            .Some(ov) => {
+                acc += ov.number.to_u64() + ov.value.len()
+                if ov.number == 6u16 {
+                    acc += decode_observe(ov.value)?.to_u64()
+                } else if ov.number == 12u16 {
+                    acc += ContentFormat.decode(ov.value)?.to_u16().to_u64()
+                } else if ov.number == 23u16 || ov.number == 27u16 {
+                    let bv: BlockValue = BlockValue.decode(ov.value)?
+                    acc += bv.num.to_u64() + bv.block_size().to_u64()
+                }
+            },
+            .None => break,
+        }
+    }
+    let pay: [u8] = view.payload()
+    acc += pay.len()
+    let out_len: u64 = reencode_view_into_slice(view, mut scratch)?
+    acc + out_len
+}
+
+test "budget_zero_alloc_udp_parse_iter_and_reencode" {
+    let p: Packet = Packet.new(.Confirmable, MessageCode.content(), 0x4242u16)
+    p.set_token([0x10u8, 0x20u8, 0x30u8, 0x40u8])?
+    p.add_option_bytes(.ETag, [0x01u8, 0x02u8, 0x03u8, 0x04u8])
+    p.set_observe(512u32)?
+    p.set_uri_path("/sensors/v2/temp")
+    p.set_content_format(.ApplicationSenmlCbor)
+    p.set_block2(BlockValue.new(7u32, true, 5u8)?)
+    p.add_option_uint(.NoResponse, 2u32)
+    p.set_payload_bytes("{\"bn\":\"dev-1\",\"v\":23.4}")
+    let wire: Vec<u8> = encode_packet(p)?
+
+    let scratch: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let score: u64 = zero_alloc_udp_parse_and_reencode(
+        wire.view_of(),
+        mut scratch.items.slice_mut(0u64, 256u64),
+    )?
+    assert score > 0u64
+    assert prop_bytes_eq(scratch.view_of()[0u64..wire.len()], wire.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_tcp_walk(stream: [u8]) -> u64 fails { CoapError } {
+    let it: TcpStreamIter = TcpStreamIter.new(stream)
+    let total: u64 = 0u64
+    loop {
+        match it.next()? {
+            .Some(frame) => {
+                total += frame.code.raw.to_u64() + frame.token_slice().len() + frame.payload().len()
+                let oit: OptionIter = frame.options()
+                loop {
+                    match oit.next()? {
+                        .Some(ov) => total += ov.number.to_u64() + ov.value.len(),
+                        .None => break,
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    total
+}
+
+test "budget_zero_alloc_tcp_stream_iter" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p1: Packet = Packet.new(.Confirmable, MessageCode.get(), 0u16)
+    p1.set_token([0xAAu8, 0xBBu8])?
+    p1.set_uri_path("/a/b")
+    encode_tcp_packet_into(p1, mut stream)?
+
+    let p2: Packet = Packet.new(.Confirmable, MessageCode.content(), 0u16)
+    p2.set_token([0xAAu8, 0xBBu8])?
+    p2.set_content_format(.ApplicationJson)
+    p2.set_payload_bytes("{\"ok\":true,\"items\":[1,2,3,4,5]}")
+    encode_tcp_packet_into(p2, mut stream)?
+
+    let total: u64 = zero_alloc_tcp_walk(stream.view_of())?
+    assert total > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_link_walk(doc: [u8]) -> u64 fails { CoapError } {
+    let it: LinkFormatIter = LinkFormatIter.new(doc)
+    let count: u64 = 0u64
+    loop {
+        match it.next()? {
+            .Some(ev) => {
+                count += ev.target.len()
+                let ait: LinkAttrIter = ev.attrs()
+                loop {
+                    match ait.next() {
+                        .Some(av) => count += av.key.len() + av.raw_value.len(),
+                        .None => break,
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    count
+}
+
+test "budget_zero_alloc_link_format_iter" {
+    let doc: str = "</sensors/temp>;rt=\"temperature-c\";if=\"sensor\";obs,</sensors/light>;ct=50"
+    let n: u64 = zero_alloc_link_walk(doc)?
+    assert n > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// std.Tape Property Tests & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_udp_packet_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let scratch: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    for _ in 0u64..16u64 {
+        let mt: MessageType = match t.pick(4u64) {
+            0u64 => .Confirmable,
+            1u64 => .NonConfirmable,
+            2u64 => .Acknowledgement,
+            _ => .Reset,
+        }
+        let code_byte: u8 = (1u64 + t.pick(255u64)).to_u8()
+        let mid: u16 = t.pick(65536u64).to_u16()
+        let p: Packet = Packet.new(mt, MessageCode.from_u8(code_byte), mid)
+        let tok: Vec<u8> = draw_bytes(mut t, 8u64)
+        p.set_token(tok.view_of())?
+
+        let opt_n: u64 = t.pick(10u64)
+        let j: u64 = 0u64
+        while j < opt_n {
+            let num: u16 = match t.pick(4u64) {
+                0u64 => (1u64 + t.pick(28u64)).to_u16(),
+                1u64 => (250u64 + t.pick(50u64)).to_u16(),
+                2u64 => (500u64 + t.pick(2000u64)).to_u16(),
+                _ => t.pick(65536u64).to_u16(),
+            }
+            let val_max: u64 = if t.pick(6u64) == 0u64 { 280u64 } else { 18u64 }
+            let val: Vec<u8> = draw_bytes(mut t, val_max)
+            p.add_option(.Unknown(num), move val)
+            j += 1u64
+        }
+
+        let pay: Vec<u8> = draw_bytes(mut t, 128u64)
+        p.set_payload(move pay)
+
+        let wire: Vec<u8> = encode_packet(p)?
+        let view: PacketView = PacketView.parse(wire.view_of())?
+        assert view.header.msg_type == mt
+        assert view.header.code.raw == code_byte
+        assert view.header.message_id == mid
+        assert view.header.token.eq_slice(tok.view_of())
+        assert view.option_count == opt_n.to_u32()
+        assert prop_bytes_eq(view.payload(), p.payload.view_of())
+
+        // Re-encoding the validated view into a slice MUST match wire bytes bit-for-bit!
+        let written: u64 = reencode_view_into_slice(view, mut scratch.items.slice_mut(0u64, 2048u64))?
+        assert written == wire.len()
+        assert prop_bytes_eq(scratch.view_of()[0u64..written], wire.view_of())
+    }
+}
+
+test "prop_tcp_packet_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let code_byte: u8 = (1u64 + t.pick(255u64)).to_u8()
+        let p: Packet = Packet.new(.Confirmable, MessageCode.from_u8(code_byte), 0u16)
+        let tok: Vec<u8> = draw_bytes(mut t, 8u64)
+        p.set_token(tok.view_of())?
+        let opt_n: u64 = t.pick(6u64)
+        let j: u64 = 0u64
+        while j < opt_n {
+            let num: u16 = (1u64 + t.pick(400u64)).to_u16()
+            let val: Vec<u8> = draw_bytes(mut t, 24u64)
+            p.add_option(.Unknown(num), move val)
+            j += 1u64
+        }
+        let pay_max: u64 = match t.pick(3u64) {
+            0u64 => 8u64,
+            1u64 => 40u64,
+            _ => 320u64,
+        }
+        let pay: Vec<u8> = draw_bytes(mut t, pay_max)
+        p.set_payload(move pay)
+
+        let frame: Vec<u8> = encode_tcp_packet(p)?
+        let view: TcpPacketView = TcpPacketView.parse_exact(frame.view_of())?
+        assert view.code.raw == code_byte
+        assert view.token.eq_slice(tok.view_of())
+        assert view.option_count == opt_n.to_u32()
+        assert prop_bytes_eq(view.payload(), p.payload.view_of())
+    }
+}
+
+test "fuzz_zero_trap_all_parsers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let completed: u64 = 0u64
+    for _ in 0u64..40u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 64u64)
+        // Sometimes force valid UDP v1 header byte to explore deeper option states
+        if raw.len() >= 4u64 && t.pick(2u64) == 0u64 {
+            raw[0u64] = (raw[0u64] & 0x3Fu8) | 0x40u8
+        }
+
+        let r_udp: Result<PacketView, CoapError> = try PacketView.parse(raw.view_of())
+        if r_udp is .Ok(v) {
+            let it: OptionIter = v.options()
+            let seen: u32 = 0u32
+            loop {
+                let step: Result<Option<OptionView>, CoapError> = try it.next()
+                match step {
+                    .Ok(.Some(ov)) => {
+                        seen += 1u32
+                        let _ = try decode_uint32(ov.value)
+                        let _ = try BlockValue.decode(ov.value)
+                        let _ = try decode_observe(ov.value)
+                    },
+                    _ => break,
+                }
+            }
+            assert seen == v.option_count
+        }
+
+        let _ = try TcpPacketView.parse(raw.view_of())
+        let _ = try TcpPacketView.parse_ws(raw.view_of())
+
+        let lit: LinkFormatIter = LinkFormatIter.new(raw.view_of())
+        let guard: u64 = 0u64
+        while guard < 16u64 {
+            let next: Result<Option<LinkEntryView>, CoapError> = try lit.next()
+            match next {
+                .Ok(.Some(ev)) => {
+                    let ait: LinkAttrIter = ev.attrs()
+                    let ag: u64 = 0u64
+                    while ag < 16u64 {
+                        if ait.next() is .None { break }
+                        ag += 1u64
+                    }
+                },
+                _ => break,
+            }
+            guard += 1u64
+        }
+        completed += 1u64
+    }
+    assert completed == 40u64
+}

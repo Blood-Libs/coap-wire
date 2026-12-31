@@ -1,0 +1,755 @@
+/// CoAP UDP header, message types, codes, classes, and inline 8-byte token (RFC 7252 / RFC 8323).
+namespace coap_wire
+
+/// Required CoAP protocol version (`1`, RFC 7252 Section 3).
+pub const COAP_VERSION: u8 = 1u8
+
+/// Maximum valid CoAP token length in bytes (`8`, RFC 7252 Section 3).
+pub const MAX_TOKEN_LEN: u8 = 8u8
+
+/// Payload marker byte separating options from non-empty payload (`0xFF`, RFC 7252 Section 3).
+pub const PAYLOAD_MARKER: u8 = 0xFFu8
+
+/// Default conservative packet size limit (`1280` bytes, IPv6 minimum MTU).
+pub const DEFAULT_MAX_PACKET_SIZE: u64 = 1280u64
+
+/// Maximum UDP datagram payload size (`65535` bytes).
+pub const MAX_UDP_PACKET_SIZE: u64 = 65535u64
+
+/// Maximum encodable CoAP option value length (`65535 + 269 = 65804` bytes).
+pub const MAX_OPTION_VALUE_LEN: u64 = 65804u64
+
+// ---------------------------------------------------------------------------
+// MessageType (RFC 7252 Section 3)
+// ---------------------------------------------------------------------------
+
+/// CoAP UDP message transport type (2-bit `T` field in header byte 0).
+@derive(Copy, Eq, Show)
+pub enum MessageType {
+    /// Confirmable (`CON`, `0`) — requires acknowledgement.
+    Confirmable
+    /// Non-confirmable (`NON`, `1`) — fire-and-forget.
+    NonConfirmable
+    /// Acknowledgement (`ACK`, `2`) — acknowledges a Confirmable message.
+    Acknowledgement
+    /// Reset (`RST`, `3`) — rejects a message that could not be processed.
+    Reset
+}
+
+/// Decode a 2-bit message type integer (`0..=3`).
+@inline(always)
+pub fn MessageType.from_u8(raw: u8) -> Option<MessageType> {
+    match raw {
+        0u8 => .Some(.Confirmable),
+        1u8 => .Some(.NonConfirmable),
+        2u8 => .Some(.Acknowledgement),
+        3u8 => .Some(.Reset),
+        _ => .None,
+    }
+}
+
+/// Encode `MessageType` to its 2-bit wire value (`0..=3`).
+@inline(always)
+pub fn MessageType.to_u8(t: MessageType) -> u8 {
+    match t {
+        .Confirmable => 0u8,
+        .NonConfirmable => 1u8,
+        .Acknowledgement => 2u8,
+        .Reset => 3u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RequestMethod, ResponseCode, SignalingCode, MessageClass, MessageCode
+// ---------------------------------------------------------------------------
+
+/// Standard CoAP request method codes (class `0`, RFC 7252 & RFC 8132).
+@derive(Copy, Eq, Show)
+pub enum RequestMethod {
+    Get
+    Post
+    Put
+    Delete
+    Fetch
+    Patch
+    IPatch
+}
+
+/// Encode a `RequestMethod` to its wire code byte.
+@inline(always)
+pub fn RequestMethod.to_u8(m: RequestMethod) -> u8 {
+    match m {
+        .Get => 0x01u8,
+        .Post => 0x02u8,
+        .Put => 0x03u8,
+        .Delete => 0x04u8,
+        .Fetch => 0x05u8,
+        .Patch => 0x06u8,
+        .IPatch => 0x07u8,
+    }
+}
+
+/// Convert a `RequestMethod` to a `MessageCode`.
+@inline(always)
+pub fn RequestMethod.to_code(m: RequestMethod) -> MessageCode {
+    MessageCode { raw: m.to_u8() }
+}
+
+/// Standard CoAP response codes (classes `2`, `4`, `5` — RFC 7252 / 7959 / 8132 / 8516 / 8768).
+@derive(Copy, Eq, Show)
+pub enum ResponseCode {
+    // 2.xx Success
+    Created
+    Deleted
+    Valid
+    Changed
+    Content
+    Continue
+    // 4.xx Client Error
+    BadRequest
+    Unauthorized
+    BadOption
+    Forbidden
+    NotFound
+    MethodNotAllowed
+    NotAcceptable
+    RequestEntityIncomplete
+    Conflict
+    PreconditionFailed
+    RequestEntityTooLarge
+    UnsupportedContentFormat
+    UnprocessableEntity
+    TooManyRequests
+    // 5.xx Server Error
+    InternalServerError
+    NotImplemented
+    BadGateway
+    ServiceUnavailable
+    GatewayTimeout
+    ProxyingNotSupported
+    HopLimitReached
+}
+
+/// Encode a `ResponseCode` to its `(class << 5) | detail` wire byte.
+@inline(always)
+pub fn ResponseCode.to_u8(r: ResponseCode) -> u8 {
+    match r {
+        .Created => 0x41u8,
+        .Deleted => 0x42u8,
+        .Valid => 0x43u8,
+        .Changed => 0x44u8,
+        .Content => 0x45u8,
+        .Continue => 0x5Fu8,
+
+        .BadRequest => 0x80u8,
+        .Unauthorized => 0x81u8,
+        .BadOption => 0x82u8,
+        .Forbidden => 0x83u8,
+        .NotFound => 0x84u8,
+        .MethodNotAllowed => 0x85u8,
+        .NotAcceptable => 0x86u8,
+        .RequestEntityIncomplete => 0x88u8,
+        .Conflict => 0x89u8,
+        .PreconditionFailed => 0x8Cu8,
+        .RequestEntityTooLarge => 0x8Du8,
+        .UnsupportedContentFormat => 0x8Fu8,
+        .UnprocessableEntity => 0x96u8,
+        .TooManyRequests => 0x9Du8,
+
+        .InternalServerError => 0xA0u8,
+        .NotImplemented => 0xA1u8,
+        .BadGateway => 0xA2u8,
+        .ServiceUnavailable => 0xA3u8,
+        .GatewayTimeout => 0xA4u8,
+        .ProxyingNotSupported => 0xA5u8,
+        .HopLimitReached => 0xA8u8,
+    }
+}
+
+/// Convert a `ResponseCode` to a `MessageCode`.
+@inline(always)
+pub fn ResponseCode.to_code(r: ResponseCode) -> MessageCode {
+    MessageCode { raw: r.to_u8() }
+}
+
+/// True iff this response code is in class `2.xx` (Success).
+@inline(always)
+pub fn ResponseCode.is_success(r: ResponseCode) -> bool {
+    r.to_u8() < 0x80u8
+}
+
+/// True iff this response code is in class `4.xx` or `5.xx`.
+@inline(always)
+pub fn ResponseCode.is_error(r: ResponseCode) -> bool {
+    r.to_u8() >= 0x80u8
+}
+
+/// True iff this response code is in class `4.xx` (Client Error).
+@inline(always)
+pub fn ResponseCode.is_client_error(r: ResponseCode) -> bool {
+    let b: u8 = r.to_u8()
+    b >= 0x80u8 && b < 0xA0u8
+}
+
+/// True iff this response code is in class `5.xx` (Server Error).
+@inline(always)
+pub fn ResponseCode.is_server_error(r: ResponseCode) -> bool {
+    r.to_u8() >= 0xA0u8
+}
+
+/// CoAP-over-TCP/TLS/WebSockets signaling codes (class `7`, RFC 8323 Section 5).
+@derive(Copy, Eq, Show)
+pub enum SignalingCode {
+    /// `7.01` Capabilities and Settings Message (CSM).
+    Csm
+    /// `7.02` Ping.
+    Ping
+    /// `7.03` Pong.
+    Pong
+    /// `7.04` Release.
+    Release
+    /// `7.05` Abort.
+    Abort
+}
+
+/// Encode a `SignalingCode` to its wire code byte.
+@inline(always)
+pub fn SignalingCode.to_u8(s: SignalingCode) -> u8 {
+    match s {
+        .Csm => 0xE1u8,
+        .Ping => 0xE2u8,
+        .Pong => 0xE3u8,
+        .Release => 0xE4u8,
+        .Abort => 0xE5u8,
+    }
+}
+
+/// Convert a `SignalingCode` to a `MessageCode`.
+@inline(always)
+pub fn SignalingCode.to_code(s: SignalingCode) -> MessageCode {
+    MessageCode { raw: s.to_u8() }
+}
+
+/// Classified CoAP message code (empty, request method, response code, signaling, or reserved).
+@derive(Copy, Eq, Show)
+pub enum MessageClass {
+    Empty
+    Request(RequestMethod)
+    Response(ResponseCode)
+    Signaling(SignalingCode)
+    Reserved(u8)
+}
+
+/// Raw 8-bit CoAP message code packed as `(class << 5) | detail` (`class: 0..=7`, `detail: 0..=31`).
+@derive(Copy, Eq, Show)
+pub struct MessageCode {
+    pub raw: u8
+}
+
+/// Construct a `MessageCode` from a raw wire byte.
+@inline(always)
+pub fn MessageCode.from_u8(raw: u8) -> MessageCode {
+    MessageCode { raw }
+}
+
+/// Construct a `MessageCode` from `class` (`0..=7`) and `detail` (`0..=31`).
+@inline(always)
+pub fn MessageCode.from_parts(class: u8, detail: u8) -> MessageCode fails { CoapError } {
+    if class > 7u8 || detail > 31u8 {
+        fail .InvalidCodeFormat
+    }
+    MessageCode { raw: (class << 5u8) | detail }
+}
+
+/// Empty message code (`0.00`).
+@inline(always)
+pub fn MessageCode.empty() -> MessageCode { MessageCode { raw: 0x00u8 } }
+
+/// Request method code (`0.01..0.07`).
+@inline(always)
+pub fn MessageCode.request(m: RequestMethod) -> MessageCode { m.to_code() }
+
+/// Response code (`2.xx`, `4.xx`, `5.xx`).
+@inline(always)
+pub fn MessageCode.response(r: ResponseCode) -> MessageCode { r.to_code() }
+
+/// Signaling code (`7.01..7.05`, RFC 8323).
+@inline(always)
+pub fn MessageCode.signaling(s: SignalingCode) -> MessageCode { s.to_code() }
+
+/// Convenience constructors for common methods and status codes.
+@inline(always)
+pub fn MessageCode.get() -> MessageCode { MessageCode { raw: 0x01u8 } }
+@inline(always)
+pub fn MessageCode.post() -> MessageCode { MessageCode { raw: 0x02u8 } }
+@inline(always)
+pub fn MessageCode.put() -> MessageCode { MessageCode { raw: 0x03u8 } }
+@inline(always)
+pub fn MessageCode.delete() -> MessageCode { MessageCode { raw: 0x04u8 } }
+@inline(always)
+pub fn MessageCode.fetch() -> MessageCode { MessageCode { raw: 0x05u8 } }
+@inline(always)
+pub fn MessageCode.patch() -> MessageCode { MessageCode { raw: 0x06u8 } }
+@inline(always)
+pub fn MessageCode.ipatch() -> MessageCode { MessageCode { raw: 0x07u8 } }
+@inline(always)
+pub fn MessageCode.created() -> MessageCode { MessageCode { raw: 0x41u8 } }
+@inline(always)
+pub fn MessageCode.deleted() -> MessageCode { MessageCode { raw: 0x42u8 } }
+@inline(always)
+pub fn MessageCode.valid() -> MessageCode { MessageCode { raw: 0x43u8 } }
+@inline(always)
+pub fn MessageCode.changed() -> MessageCode { MessageCode { raw: 0x44u8 } }
+@inline(always)
+pub fn MessageCode.content() -> MessageCode { MessageCode { raw: 0x45u8 } }
+@inline(always)
+pub fn MessageCode.continue_code() -> MessageCode { MessageCode { raw: 0x5Fu8 } }
+@inline(always)
+pub fn MessageCode.bad_request() -> MessageCode { MessageCode { raw: 0x80u8 } }
+@inline(always)
+pub fn MessageCode.unauthorized() -> MessageCode { MessageCode { raw: 0x81u8 } }
+@inline(always)
+pub fn MessageCode.bad_option() -> MessageCode { MessageCode { raw: 0x82u8 } }
+@inline(always)
+pub fn MessageCode.forbidden() -> MessageCode { MessageCode { raw: 0x83u8 } }
+@inline(always)
+pub fn MessageCode.not_found() -> MessageCode { MessageCode { raw: 0x84u8 } }
+@inline(always)
+pub fn MessageCode.method_not_allowed() -> MessageCode { MessageCode { raw: 0x85u8 } }
+@inline(always)
+pub fn MessageCode.not_acceptable() -> MessageCode { MessageCode { raw: 0x86u8 } }
+@inline(always)
+pub fn MessageCode.precondition_failed() -> MessageCode { MessageCode { raw: 0x8Cu8 } }
+@inline(always)
+pub fn MessageCode.request_entity_too_large() -> MessageCode { MessageCode { raw: 0x8Du8 } }
+@inline(always)
+pub fn MessageCode.unsupported_content_format() -> MessageCode { MessageCode { raw: 0x8Fu8 } }
+@inline(always)
+pub fn MessageCode.too_many_requests() -> MessageCode { MessageCode { raw: 0x9Du8 } }
+@inline(always)
+pub fn MessageCode.internal_server_error() -> MessageCode { MessageCode { raw: 0xA0u8 } }
+@inline(always)
+pub fn MessageCode.not_implemented() -> MessageCode { MessageCode { raw: 0xA1u8 } }
+@inline(always)
+pub fn MessageCode.bad_gateway() -> MessageCode { MessageCode { raw: 0xA2u8 } }
+@inline(always)
+pub fn MessageCode.service_unavailable() -> MessageCode { MessageCode { raw: 0xA3u8 } }
+@inline(always)
+pub fn MessageCode.gateway_timeout() -> MessageCode { MessageCode { raw: 0xA4u8 } }
+@inline(always)
+pub fn MessageCode.proxying_not_supported() -> MessageCode { MessageCode { raw: 0xA5u8 } }
+
+/// Extract the 3-bit code class (`0..=7`).
+@inline(always)
+pub fn MessageCode.class(c: MessageCode) -> u8 {
+    (c.raw >> 5u8) & 0x07u8
+}
+
+/// Extract the 5-bit code detail (`0..=31`).
+@inline(always)
+pub fn MessageCode.detail(c: MessageCode) -> u8 {
+    c.raw & 0x1Fu8
+}
+
+/// Raw wire code byte.
+@inline(always)
+pub fn MessageCode.to_u8(c: MessageCode) -> u8 {
+    c.raw
+}
+
+/// True iff this is the Empty code (`0.00`).
+@inline(always)
+pub fn MessageCode.is_empty(c: MessageCode) -> bool {
+    c.raw == 0x00u8
+}
+
+/// True iff this is a class-0 non-empty request code (`0.01..0.31`).
+@inline(always)
+pub fn MessageCode.is_request(c: MessageCode) -> bool {
+    c.raw > 0x00u8 && c.raw < 0x20u8
+}
+
+/// True iff this is a response code (classes `2`, `3`, `4`, `5`).
+@inline(always)
+pub fn MessageCode.is_response(c: MessageCode) -> bool {
+    let cls: u8 = c.class()
+    cls == 2u8 || cls == 4u8 || cls == 5u8
+}
+
+/// True iff this is a `2.xx` success response code.
+@inline(always)
+pub fn MessageCode.is_success(c: MessageCode) -> bool {
+    c.class() == 2u8
+}
+
+/// True iff this is a `4.xx` client error response code.
+@inline(always)
+pub fn MessageCode.is_client_error(c: MessageCode) -> bool {
+    c.class() == 4u8
+}
+
+/// True iff this is a `5.xx` server error response code.
+@inline(always)
+pub fn MessageCode.is_server_error(c: MessageCode) -> bool {
+    c.class() == 5u8
+}
+
+/// True iff this is a `7.xx` RFC 8323 signaling code.
+@inline(always)
+pub fn MessageCode.is_signaling(c: MessageCode) -> bool {
+    c.class() == 7u8
+}
+
+/// Classify this code into `MessageClass`.
+pub fn MessageCode.to_class(c: MessageCode) -> MessageClass {
+    match c.raw {
+        0x00u8 => .Empty,
+
+        0x01u8 => .Request(.Get),
+        0x02u8 => .Request(.Post),
+        0x03u8 => .Request(.Put),
+        0x04u8 => .Request(.Delete),
+        0x05u8 => .Request(.Fetch),
+        0x06u8 => .Request(.Patch),
+        0x07u8 => .Request(.IPatch),
+
+        0x41u8 => .Response(.Created),
+        0x42u8 => .Response(.Deleted),
+        0x43u8 => .Response(.Valid),
+        0x44u8 => .Response(.Changed),
+        0x45u8 => .Response(.Content),
+        0x5Fu8 => .Response(.Continue),
+
+        0x80u8 => .Response(.BadRequest),
+        0x81u8 => .Response(.Unauthorized),
+        0x82u8 => .Response(.BadOption),
+        0x83u8 => .Response(.Forbidden),
+        0x84u8 => .Response(.NotFound),
+        0x85u8 => .Response(.MethodNotAllowed),
+        0x86u8 => .Response(.NotAcceptable),
+        0x88u8 => .Response(.RequestEntityIncomplete),
+        0x89u8 => .Response(.Conflict),
+        0x8Cu8 => .Response(.PreconditionFailed),
+        0x8Du8 => .Response(.RequestEntityTooLarge),
+        0x8Fu8 => .Response(.UnsupportedContentFormat),
+        0x96u8 => .Response(.UnprocessableEntity),
+        0x9Du8 => .Response(.TooManyRequests),
+
+        0xA0u8 => .Response(.InternalServerError),
+        0xA1u8 => .Response(.NotImplemented),
+        0xA2u8 => .Response(.BadGateway),
+        0xA3u8 => .Response(.ServiceUnavailable),
+        0xA4u8 => .Response(.GatewayTimeout),
+        0xA5u8 => .Response(.ProxyingNotSupported),
+        0xA8u8 => .Response(.HopLimitReached),
+
+        0xE1u8 => .Signaling(.Csm),
+        0xE2u8 => .Signaling(.Ping),
+        0xE3u8 => .Signaling(.Pong),
+        0xE4u8 => .Signaling(.Release),
+        0xE5u8 => .Signaling(.Abort),
+
+        other => .Reserved(other),
+    }
+}
+
+/// Return the known `RequestMethod`, if any.
+pub fn MessageCode.as_request(c: MessageCode) -> Option<RequestMethod> {
+    match c.to_class() {
+        .Request(m) => .Some(m),
+        _ => .None,
+    }
+}
+
+/// Return the known `ResponseCode`, if any.
+pub fn MessageCode.as_response(c: MessageCode) -> Option<ResponseCode> {
+    match c.to_class() {
+        .Response(r) => .Some(r),
+        _ => .None,
+    }
+}
+
+/// Return the known `SignalingCode`, if any.
+pub fn MessageCode.as_signaling(c: MessageCode) -> Option<SignalingCode> {
+    match c.to_class() {
+        .Signaling(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Format a `MessageCode` in standard RFC 7252 `"c.dd"` notation (e.g. `"2.05"`).
+pub fn MessageCode.format(c: MessageCode) -> str {
+    let cls: u8 = c.class()
+    let det: u8 = c.detail()
+    let tens: u8 = det / 10u8
+    let ones: u8 = det % 10u8
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    b.push_byte(48u8 + cls)
+    b.push_byte(46u8)
+    b.push_byte(48u8 + tens)
+    b.push_byte(48u8 + ones)
+    b.into_str() ?? "0.00"
+}
+
+/// Parse an RFC 7252 `"c.dd"` string (such as `"0.01"` or `"2.05"`) into a `MessageCode`.
+pub fn MessageCode.parse(s: str) -> MessageCode fails { CoapError } {
+    if s.len() != 4u64 || s.byte(1u64) != 46u8 {
+        fail .InvalidCodeFormat
+    }
+    let c0: u8 = s.byte(0u64)
+    let d0: u8 = s.byte(2u64)
+    let d1: u8 = s.byte(3u64)
+    if c0 < 48u8 || c0 > 55u8 || d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 {
+        fail .InvalidCodeFormat
+    }
+    let cls: u8 = c0 - 48u8
+    let det: u8 = (d0 - 48u8) * 10u8 + (d1 - 48u8)
+    MessageCode.from_parts(cls, det)?
+}
+
+// ---------------------------------------------------------------------------
+// Inline Token ([u8; 8] + len, zero heap allocation)
+// ---------------------------------------------------------------------------
+
+/// Inline CoAP token holding `0..=8` bytes with zero heap allocation.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub bytes: [u8; 8]
+    pub len: u8
+}
+
+/// An empty (0-byte) token.
+@inline(always)
+pub fn Token.empty() -> Token {
+    Token {
+        bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        len: 0u8,
+    }
+}
+
+/// Construct an inline `Token` from a byte slice (`0..=8` bytes).
+@inline
+pub fn Token.from_slice(src: [u8]) -> Token fails { CoapError } {
+    let n: u64 = src.len()
+    if n > 8u64 {
+        fail .InvalidTokenLength { tkl: if n > 255u64 { 255u8 } else { n.to_u8() } }
+    }
+    let arr: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let i: u64 = 0u64
+    while i < n {
+        arr[i] = src[i]
+        i += 1u64
+    }
+    Token { bytes: arr, len: n.to_u8() }
+}
+
+/// Number of active bytes in the token (`0..=8`).
+@inline(always)
+pub fn Token.len(t: Token) -> u64 {
+    t.len.to_u64()
+}
+
+/// True iff this token has length `0`.
+@inline(always)
+pub fn Token.is_empty(t: Token) -> bool {
+    t.len == 0u8
+}
+
+/// Read byte `idx` (`0 <= idx < t.len()`).
+@inline(always)
+pub fn Token.byte(t: Token, idx: u64) -> u8 {
+    t.bytes[idx]
+}
+
+/// Compare this inline token against a byte slice without allocating.
+@inline
+pub fn Token.eq_slice(t: Token, other: [u8]) -> bool {
+    let n: u64 = t.len.to_u64()
+    if n != other.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if t.bytes[i] != other[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Copy active token bytes into an owned `Vec<u8>`.
+pub fn Token.to_vec(t: Token) -> Vec<u8> {
+    let n: u64 = t.len.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Append active token bytes into a `std.bytes.Bytes` buffer.
+@inline
+pub fn Token.write_into(t: Token, mut out: std.bytes.Bytes) {
+    let n: u64 = t.len.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(t.bytes[i])
+        i += 1u64
+    }
+}
+
+/// Copy active token bytes into `dst[at..at + t.len()]` and return `at + t.len()`.
+@inline
+pub fn Token.write_slice(t: Token, mut dst: [u8], at: u64) -> u64 fails { CoapError } {
+    let n: u64 = t.len.to_u64()
+    if dst.len() < at || dst.len() - at < n {
+        fail .PacketTooLarge { size: at + n, limit: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[at + i] = t.bytes[i]
+        i += 1u64
+    }
+    at + n
+}
+
+// ---------------------------------------------------------------------------
+// CoAP UDP Header (4 bytes + inline 0..=8 byte token, RFC 7252 Section 3)
+// ---------------------------------------------------------------------------
+
+/// Decoded CoAP UDP message header including the inline `0..=8`-byte token.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub version: u8
+    pub msg_type: MessageType
+    pub token_len: u8
+    pub code: MessageCode
+    pub message_id: u16
+    pub token: Token
+}
+
+/// Create a CoAP v1 UDP header with an empty token.
+@inline(always)
+pub fn Header.new(msg_type: MessageType, code: MessageCode, message_id: u16) -> Header {
+    Header {
+        version: COAP_VERSION,
+        msg_type,
+        token_len: 0u8,
+        code,
+        message_id,
+        token: Token.empty(),
+    }
+}
+
+/// Create a CoAP v1 UDP header with an explicit token slice (`0..=8` bytes).
+@inline
+pub fn Header.with_token(
+    msg_type: MessageType,
+    code: MessageCode,
+    message_id: u16,
+    token: [u8],
+) -> Header fails { CoapError } {
+    let tok: Token = Token.from_slice(token)?
+    Header {
+        version: COAP_VERSION,
+        msg_type,
+        token_len: tok.len,
+        code,
+        message_id,
+        token: tok,
+    }
+}
+
+/// Total wire length of the fixed 4-byte UDP header plus its token (`4..=12`).
+@inline(always)
+pub fn Header.wire_len(h: Header) -> u64 {
+    4u64 + h.token_len.to_u64()
+}
+
+/// Decode a CoAP UDP header and inline token from `buf` with strict RFC 7252 Section 3 validation.
+@inline
+pub fn Header.decode_udp(buf: [u8]) -> Header fails { CoapError } {
+    let n: u64 = buf.len()
+    if n < 4u64 {
+        fail .TruncatedHeader { len: n, needed: 4u64 }
+    }
+    let b0: u8 = buf[0u64]
+    let ver: u8 = (b0 >> 6u8) & 0x03u8
+    if ver != COAP_VERSION {
+        fail .UnsupportedVersion { version: ver }
+    }
+    let t_bits: u8 = (b0 >> 4u8) & 0x03u8
+    let msg_type: MessageType = match t_bits {
+        0u8 => .Confirmable,
+        1u8 => .NonConfirmable,
+        2u8 => .Acknowledgement,
+        _ => .Reset,
+    }
+    let tkl: u8 = b0 & 0x0Fu8
+    if tkl > MAX_TOKEN_LEN {
+        fail .InvalidTokenLength { tkl }
+    }
+    let tkl_u64: u64 = tkl.to_u64()
+    if n - 4u64 < tkl_u64 {
+        fail .TruncatedToken { tkl, remaining: n - 4u64 }
+    }
+    let code: MessageCode = MessageCode { raw: buf[1u64] }
+    let message_id: u16 = std.bytes.load_u16_be(buf, 2u64)
+
+    let tok_arr: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let i: u64 = 0u64
+    while i < tkl_u64 {
+        tok_arr[i] = buf[4u64 + i]
+        i += 1u64
+    }
+    Header {
+        version: ver,
+        msg_type,
+        token_len: tkl,
+        code,
+        message_id,
+        token: Token { bytes: tok_arr, len: tkl },
+    }
+}
+
+/// Encode this UDP header + token into `out` (appending `4 + token_len` bytes).
+@inline
+pub fn Header.encode_udp_into(h: Header, mut out: std.bytes.Bytes) fails { CoapError } {
+    if h.version != COAP_VERSION {
+        fail .UnsupportedVersion { version: h.version }
+    }
+    let tkl: u8 = h.token.len
+    if tkl > MAX_TOKEN_LEN {
+        fail .InvalidTokenLength { tkl }
+    }
+    let b0: u8 = ((h.version & 0x03u8) << 6u8) | ((h.msg_type.to_u8() & 0x03u8) << 4u8) | (tkl & 0x0Fu8)
+    out.push_byte(b0)
+    out.push_byte(h.code.raw)
+    out.push_u16_be(h.message_id)
+    h.token.write_into(mut out)
+}
+
+/// Encode this UDP header + token directly into `dst[at..]` and return the new cursor offset.
+@inline
+pub fn Header.encode_udp_slice(h: Header, mut dst: [u8], at: u64) -> u64 fails { CoapError } {
+    if h.version != COAP_VERSION {
+        fail .UnsupportedVersion { version: h.version }
+    }
+    let tkl: u8 = h.token.len
+    if tkl > MAX_TOKEN_LEN {
+        fail .InvalidTokenLength { tkl }
+    }
+    let need: u64 = 4u64 + tkl.to_u64()
+    if dst.len() < at || dst.len() - at < need {
+        fail .PacketTooLarge { size: at + need, limit: dst.len() }
+    }
+    let b0: u8 = ((h.version & 0x03u8) << 6u8) | ((h.msg_type.to_u8() & 0x03u8) << 4u8) | (tkl & 0x0Fu8)
+    dst[at] = b0
+    dst[at + 1u64] = h.code.raw
+    dst[at + 2u64] = (h.message_id >> 8u16).to_u8()
+    dst[at + 3u64] = (h.message_id & 0xFFu16).to_u8()
+    h.token.write_slice(mut dst, at + 4u64)?
+}

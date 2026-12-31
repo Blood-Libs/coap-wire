@@ -1,0 +1,411 @@
+/// Constrained RESTful Environments (CoRE) Link Format (`/.well-known/core`, RFC 6690)
+/// zero-allocation streaming parser and owned parser/formatter.
+namespace coap_wire
+
+// ---------------------------------------------------------------------------
+// Standard RFC 6690 / RFC 8288 Link Attribute Constants
+// ---------------------------------------------------------------------------
+
+pub const LINK_ATTR_REL: str = "rel"
+pub const LINK_ATTR_ANCHOR: str = "anchor"
+pub const LINK_ATTR_TITLE: str = "title"
+pub const LINK_ATTR_RT: str = "rt"
+pub const LINK_ATTR_IF: str = "if"
+pub const LINK_ATTR_SZ: str = "sz"
+pub const LINK_ATTR_CT: str = "ct"
+pub const LINK_ATTR_OBS: str = "obs"
+
+// ---------------------------------------------------------------------------
+// ASCII Whitespace & Slice Helpers (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@inline
+priv fn trim_ascii_slice(src: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = src.len()
+    while start < end && is_ascii_ws(src[start]) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(src[end - 1u64]) {
+        end -= 1u64
+    }
+    src[start..end]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc LinkFormatIter & LinkAttrIter (@derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single `<uri-reference>;attr1=val1;attr2="val2"` link entry.
+@derive(Copy)
+pub struct LinkEntryView {
+    /// Target URI reference bytes inside `<...>`.
+    pub target: [u8]
+    /// Raw semicolon-delimited attribute segment following `>`.
+    pub attrs_raw: [u8]
+}
+
+/// Create a zero-allocation `LinkAttrIter` over this entry's attributes.
+@inline(always)
+pub fn LinkEntryView.attrs(e: LinkEntryView) -> LinkAttrIter {
+    LinkAttrIter.new(e.attrs_raw)
+}
+
+/// Zero-copy view of one link attribute (`key`, optional `raw_value`, and quote state).
+@derive(Copy)
+pub struct LinkAttrView {
+    /// Trimmed attribute key bytes (e.g. `rt`, `if`, `ct`, `obs`).
+    pub key: [u8]
+    /// Trimmed raw value bytes (includes surrounding `"` if `is_quoted` is true; empty if valueless).
+    pub raw_value: [u8]
+    /// True iff `=` was present in this attribute.
+    pub has_value: bool
+    /// True iff `raw_value` starts and ends with `"`.
+    pub is_quoted: bool
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over RFC 6690 link entries separated by `,`.
+@derive(Copy)
+pub struct LinkFormatIter {
+    priv data: [u8]
+    priv pos: u64
+    priv failed: bool
+}
+
+/// Create a zero-allocation `LinkFormatIter` over UTF-8 link-format bytes (such as a `str` or payload `[u8]`).
+@inline(always)
+pub fn LinkFormatIter.new(data: [u8]) -> LinkFormatIter {
+    LinkFormatIter { data, pos: 0u64, failed: false }
+}
+
+/// Parse and yield the next `LinkEntryView`, or `.None` when complete.
+pub fn LinkFormatIter.next(mut it: LinkFormatIter) -> Option<LinkEntryView> fails { CoapError } {
+    if it.failed {
+        return .None
+    }
+    let n: u64 = it.data.len()
+    let p: u64 = it.pos
+
+    // Skip leading ASCII whitespace
+    while p < n && is_ascii_ws(it.data[p]) {
+        p += 1u64
+    }
+    if p >= n {
+        it.pos = n
+        return .None
+    }
+
+    // Must start with '<' (60)
+    if it.data[p] != 60u8 {
+        it.failed = true
+        fail .InvalidLinkFormat { offset: p }
+    }
+    p += 1u64
+    let target_start: u64 = p
+
+    // Scan until '>' (62), rejecting unencoded '<' (60) or '"' (34) inside URI-Reference
+    while p < n && it.data[p] != 62u8 {
+        let ch: u8 = it.data[p]
+        if ch == 60u8 || ch == 34u8 {
+            it.failed = true
+            fail .InvalidLinkFormat { offset: p }
+        }
+        p += 1u64
+    }
+    if p >= n {
+        it.failed = true
+        fail .InvalidLinkFormat { offset: target_start }
+    }
+    let target_end: u64 = p
+    p += 1u64
+
+    // Scan attributes until unquoted ',' (44) or end of buffer
+    let attrs_start: u64 = p
+    let in_quotes: bool = false
+    while p < n {
+        let b: u8 = it.data[p]
+        if in_quotes {
+            if b == 92u8 {
+                // Backslash escape inside quoted-string
+                p += 1u64
+                if p >= n {
+                    it.failed = true
+                    fail .InvalidLinkFormat { offset: p }
+                }
+                p += 1u64
+            } else if b == 34u8 {
+                in_quotes = false
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        } else if b == 34u8 {
+            in_quotes = true
+            p += 1u64
+        } else if b == 44u8 {
+            break
+        } else {
+            p += 1u64
+        }
+    }
+    if in_quotes {
+        it.failed = true
+        fail .InvalidLinkFormat { offset: n }
+    }
+    let attrs_end: u64 = p
+    if p < n && it.data[p] == 44u8 {
+        p += 1u64
+    }
+    it.pos = p
+
+    // Trim leading ';' / whitespace from attrs_raw
+    let a_start: u64 = attrs_start
+    while a_start < attrs_end && (is_ascii_ws(it.data[a_start]) || it.data[a_start] == 59u8) {
+        a_start += 1u64
+    }
+    let a_end: u64 = attrs_end
+    while a_end > a_start && (is_ascii_ws(it.data[a_end - 1u64]) || it.data[a_end - 1u64] == 59u8) {
+        a_end -= 1u64
+    }
+
+    .Some(LinkEntryView {
+        target: it.data[target_start..target_end],
+        attrs_raw: it.data[a_start..a_end],
+    })
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over semicolon-delimited attributes of a `LinkEntryView`.
+@derive(Copy)
+pub struct LinkAttrIter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+/// Create a `LinkAttrIter` over raw attribute bytes.
+@inline(always)
+pub fn LinkAttrIter.new(data: [u8]) -> LinkAttrIter {
+    LinkAttrIter { data, pos: 0u64 }
+}
+
+/// Yield the next `LinkAttrView`, or `.None` when all attributes have been read.
+pub fn LinkAttrIter.next(mut it: LinkAttrIter) -> Option<LinkAttrView> {
+    let n: u64 = it.data.len()
+    let p: u64 = it.pos
+
+    // Skip separators and whitespace
+    while p < n && (is_ascii_ws(it.data[p]) || it.data[p] == 59u8) {
+        p += 1u64
+    }
+    if p >= n {
+        it.pos = n
+        return .None
+    }
+
+    let start: u64 = p
+    let eq_pos: u64 = n
+    let in_quotes: bool = false
+    while p < n {
+        let b: u8 = it.data[p]
+        if in_quotes {
+            if b == 92u8 {
+                p += 1u64
+                if p < n {
+                    p += 1u64
+                }
+            } else if b == 34u8 {
+                in_quotes = false
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        } else if b == 34u8 {
+            in_quotes = true
+            p += 1u64
+        } else if b == 59u8 {
+            break
+        } else {
+            if b == 61u8 && eq_pos == n {
+                eq_pos = p
+            }
+            p += 1u64
+        }
+    }
+    let end: u64 = p
+    if p < n && it.data[p] == 59u8 {
+        p += 1u64
+    }
+    it.pos = p
+
+    if eq_pos < end {
+        let key: [u8] = trim_ascii_slice(it.data[start..eq_pos])
+        let val: [u8] = trim_ascii_slice(it.data[eq_pos + 1u64..end])
+        let quoted: bool = val.len() >= 2u64 && val[0u64] == 34u8 && val[val.len() - 1u64] == 34u8
+        .Some(LinkAttrView {
+            key,
+            raw_value: val,
+            has_value: true,
+            is_quoted: quoted,
+        })
+    } else {
+        let key: [u8] = trim_ascii_slice(it.data[start..end])
+        .Some(LinkAttrView {
+            key,
+            raw_value: it.data[end..end],
+            has_value: false,
+            is_quoted: false,
+        })
+    }
+}
+
+/// Unquote an RFC 2616 / RFC 6690 attribute value (`"foo \"bar\""` -> `foo "bar"`).
+pub fn unquote_link_value(raw: [u8]) -> str fails { CoapError } {
+    let n: u64 = raw.len()
+    if n >= 2u64 && raw[0u64] == 34u8 && raw[n - 1u64] == 34u8 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - 2u64)
+        let i: u64 = 1u64
+        let end: u64 = n - 1u64
+        while i < end {
+            let b: u8 = raw[i]
+            if b == 92u8 && i + 1u64 < end {
+                i += 1u64
+                out.push_byte(raw[i])
+            } else {
+                out.push_byte(b)
+            }
+            i += 1u64
+        }
+        out.to_str() catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at: 0u64 },
+        }
+    } else {
+        std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at: 0u64 },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned LinkEntry & LinkAttr Parser / Formatter
+// ---------------------------------------------------------------------------
+
+/// Owned RFC 6690 link attribute.
+@derive(Eq, Show)
+pub struct LinkAttr {
+    pub key: str
+    pub value: Option<str>
+}
+
+/// Owned RFC 6690 link entry (`<target>;attrs...`).
+@derive(Eq, Show)
+pub struct LinkEntry {
+    pub target: str
+    pub attrs: Vec<LinkAttr>
+}
+
+/// Parse a complete RFC 6690 `/.well-known/core` Link-Format document into owned `LinkEntry` values.
+pub fn parse_link_format(input: str) -> Vec<LinkEntry> fails { CoapError } {
+    let out: Vec<LinkEntry> = []
+    let it: LinkFormatIter = LinkFormatIter.new(input)
+    loop {
+        match it.next()? {
+            .Some(ev) => {
+                let target: str = std.text.from_utf8_slice(ev.target) catch {
+                    std.Malformed { .. } => fail .InvalidUtf8 { at: 0u64 },
+                }
+                let attrs: Vec<LinkAttr> = []
+                let ait: LinkAttrIter = ev.attrs()
+                loop {
+                    match ait.next() {
+                        .Some(av) => {
+                            let key: str = std.text.from_utf8_slice(av.key) catch {
+                                std.Malformed { .. } => fail .InvalidUtf8 { at: 0u64 },
+                            }
+                            let val: Option<str> = if av.has_value {
+                                .Some(unquote_link_value(av.raw_value)?)
+                            } else {
+                                .None
+                            }
+                            attrs.push(LinkAttr { key, value: move val })
+                        },
+                        .None => break,
+                    }
+                }
+                out.push(LinkEntry { target, attrs: move attrs })
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn is_link_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn needs_quotes(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_link_token_byte(s.byte(i)) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Format owned `LinkEntry` records back into canonical RFC 6690 Link-Format text.
+pub fn format_link_entries(entries: [LinkEntry]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(60u8)
+        out.push_str(entries[i].target)
+        out.push_byte(62u8)
+        let j: u64 = 0u64
+        let m: u64 = entries[i].attrs.len()
+        while j < m {
+            out.push_byte(59u8)
+            out.push_str(entries[i].attrs[j].key)
+            match entries[i].attrs[j].value {
+                .Some(v) => {
+                    out.push_byte(61u8)
+                    if needs_quotes(v) {
+                        out.push_byte(34u8)
+                        let k: u64 = 0u64
+                        let vn: u64 = v.len()
+                        while k < vn {
+                            let b: u8 = v.byte(k)
+                            if b == 34u8 || b == 92u8 {
+                                out.push_byte(92u8)
+                            }
+                            out.push_byte(b)
+                            k += 1u64
+                        }
+                        out.push_byte(34u8)
+                    } else {
+                        out.push_str(v)
+                    }
+                },
+                .None => (),
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}

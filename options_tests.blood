@@ -1,0 +1,340 @@
+/// Unit tests for RFC 7252 delta-encoded options, extended deltas 13/14, payload marker 0xFF,
+/// compact uints, RFC 7959 BlockValue, RFC 7641 Observe, and IANA ContentFormat.
+namespace coap_wire
+
+priv fn opt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "rfc7252_canonical_wire_vectors" {
+    // Vector 1 (coap-lite lib.rs doc example): CON GET mid=23839 tok=[0,0,57,116] UriHost="localhost" UriPath="tv1"
+    let expected_req: [u8; 23] = [
+        0x44u8, 0x01u8, 0x5Du8, 0x1Fu8, 0x00u8, 0x00u8, 0x39u8, 0x74u8,
+        0x39u8, 0x6Cu8, 0x6Fu8, 0x63u8, 0x61u8, 0x6Cu8, 0x68u8, 0x6Fu8,
+        0x73u8, 0x74u8, 0x83u8, 0x74u8, 0x76u8, 0x31u8,
+        // Wait: count = 4 + 4 + 10 + 4 = 22 bytes — build 22-byte slice directly below
+        0x00u8,
+    ]
+    let vec1: [u8] = expected_req[0u64..22u64]
+    let p: Packet = Packet.new(.Confirmable, MessageCode.get(), 23839u16)
+    p.set_token([0x00u8, 0x00u8, 0x39u8, 0x74u8])?
+    p.add_option_str(.UriHost, "localhost")
+    p.add_option_str(.UriPath, "tv1")
+    let enc1: Vec<u8> = encode_packet(p)?
+    assert opt_bytes_eq(enc1.view_of(), vec1)
+
+    let v1: PacketView = PacketView.parse(vec1)?
+    assert v1.header.message_id == 23839u16
+    assert v1.header.code == MessageCode.get()
+    assert v1.option_count == 2u32
+    assert !v1.has_payload()
+
+    // Vector 2 (coap-lite packet.rs): CON GET mid=33950, repeated UriPath=["Hi","Test"], UriQuery=["a=1"]
+    let vec2: [u8; 20] = [
+        0x44u8, 0x01u8, 0x84u8, 0x9Eu8, 0x51u8, 0x55u8, 0x77u8, 0xE8u8,
+        0xB2u8, 0x48u8, 0x69u8, 0x04u8, 0x54u8, 0x65u8, 0x73u8, 0x74u8,
+        0x43u8, 0x61u8, 0x3Du8, 0x31u8,
+    ]
+    let v2: PacketView = PacketView.parse(vec2)?
+    assert v2.header.message_id == 33950u16
+    assert v2.option_count == 3u32
+    let it: OptionIter = v2.options()
+    let .Some(o1) = it.next()? else { assert false; return }
+    assert o1.option() == .UriPath
+    assert o1.as_str()? == "Hi"
+    let .Some(o2) = it.next()? else { assert false; return }
+    assert o2.option() == .UriPath
+    assert o2.as_str()? == "Test"
+    let .Some(o3) = it.next()? else { assert false; return }
+    assert o3.option() == .UriQuery
+    assert o3.as_str()? == "a=1"
+    assert it.next()? is .None
+
+    // Vector 3 (coap-lite packet.rs): ACK 2.05 mid=5117 payload="Hello"
+    let vec3: [u8; 14] = [
+        0x64u8, 0x45u8, 0x13u8, 0xFDu8, 0xD0u8, 0xE2u8, 0x4Du8, 0xACu8,
+        0xFFu8, 0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8,
+    ]
+    let v3: PacketView = PacketView.parse(vec3)?
+    assert v3.header.msg_type == .Acknowledgement
+    assert v3.header.code == MessageCode.content()
+    assert v3.header.message_id == 5117u16
+    assert v3.option_count == 0u32
+    assert opt_bytes_eq(v3.payload(), "Hello")
+}
+
+test "extended_option_deltas_13_and_14_and_boundaries" {
+    // Regression from coap-lite 0.13.1: IfMatch(1) + NoResponse(258) => delta = 257 (extended 1-byte: 13 + 244)
+    let p: Packet = Packet.new(.Confirmable, MessageCode.post(), 100u16)
+    p.add_option_bytes(.IfMatch, [0x01u8])
+    p.add_option_bytes(.NoResponse, [0x02u8])
+    // Delta = 269 from 258 => option 527 (extended 2-byte: 14 + 0x0000)
+    p.add_option_bytes(.Unknown(527u16), [0x03u8])
+    // Delta = 65008 from 527 => option 65535 (max u16 option number!)
+    p.add_option_bytes(.Unknown(65535u16), [0x04u8])
+
+    let wire: Vec<u8> = encode_packet(p)?
+    let v: PacketView = PacketView.parse(wire.view_of())?
+    assert v.option_count == 4u32
+
+    let it: OptionIter = v.options()
+    let .Some(o0) = it.next()? else { assert false; return }
+    assert o0.number == 1u16
+    let .Some(o1) = it.next()? else { assert false; return }
+    assert o1.number == 258u16
+    assert o1.option() == .NoResponse
+    let .Some(o2) = it.next()? else { assert false; return }
+    assert o2.number == 527u16
+    let .Some(o3) = it.next()? else { assert false; return }
+    assert o3.number == 65535u16
+    assert it.next()? is .None
+
+    // Also test exact boundary deltas 12, 13, 268, 269
+    let pb: Packet = Packet.new(.NonConfirmable, MessageCode.get(), 200u16)
+    pb.add_option_bytes(.Unknown(12u16), [])
+    pb.add_option_bytes(.Unknown(25u16), [])       // delta = 13 (1B ext = 0)
+    pb.add_option_bytes(.Unknown(293u16), [])      // delta = 268 (1B ext = 255)
+    pb.add_option_bytes(.Unknown(562u16), [])      // delta = 269 (2B ext = 0)
+    let wb: Vec<u8> = encode_packet(pb)?
+    let vb: PacketView = PacketView.parse(wb.view_of())?
+    assert vb.option_count == 4u32
+    let itb: OptionIter = vb.options()
+    assert (itb.next()? ?? OptionView { number: 0u16, value_start: 0u64, value: [] }).number == 12u16
+    assert (itb.next()? ?? OptionView { number: 0u16, value_start: 0u64, value: [] }).number == 25u16
+    assert (itb.next()? ?? OptionView { number: 0u16, value_start: 0u64, value: [] }).number == 293u16
+    assert (itb.next()? ?? OptionView { number: 0u16, value_start: 0u64, value: [] }).number == 562u16
+}
+
+test "reject_reserved_delta_length_and_overflows" {
+    // Reserved delta nibble 15 with non-15 length nibble (0xF0) -> ReservedOptionDelta
+    let r_d15: Result<PacketView, CoapError> = try PacketView.parse([0x40u8, 0x01u8, 0x00u8, 0x01u8, 0xF0u8])
+    assert r_d15 is .Err(.ReservedOptionDelta { offset: 4u64 })
+
+    // Reserved length nibble 15 (0x0F, 0x1F) -> ReservedOptionLength
+    let r_l15: Result<PacketView, CoapError> = try PacketView.parse([0x40u8, 0x01u8, 0x00u8, 0x01u8, 0x1Fu8])
+    assert r_l15 is .Err(.ReservedOptionLength { offset: 4u64 })
+
+    // coap-lite regression: extended 2-byte delta = 0xFEF3 + 269 = 0x10000 -> OptionDeltaOverflow
+    let r_ov1: Result<PacketView, CoapError> = try PacketView.parse([
+        0x40u8, 0x01u8, 0x00u8, 0x00u8, 0xE0u8, 0xFEu8, 0xF3u8,
+    ])
+    assert r_ov1 is .Err(.OptionDeltaOverflow { offset: 4u64 })
+
+    // coap-lite regression: option 0xFFFF followed by delta +1 -> OptionDeltaOverflow
+    let r_ov2: Result<PacketView, CoapError> = try PacketView.parse([
+        0x40u8, 0x01u8, 0x00u8, 0x00u8, 0xE0u8, 0xFEu8, 0xF2u8, 0x10u8,
+    ])
+    assert r_ov2 is .Err(.OptionDeltaOverflow { offset: 7u64 })
+
+    // Truncated extended delta / length / option value
+    let r_t1: Result<PacketView, CoapError> = try PacketView.parse([0x40u8, 0x01u8, 0x00u8, 0x00u8, 0xD0u8])
+    assert r_t1 is .Err(.TruncatedOption { .. })
+    let r_t2: Result<PacketView, CoapError> = try PacketView.parse([0x40u8, 0x01u8, 0x00u8, 0x00u8, 0xE0u8, 0x01u8])
+    assert r_t2 is .Err(.TruncatedOption { .. })
+    let r_t3: Result<PacketView, CoapError> = try PacketView.parse([0x40u8, 0x01u8, 0x00u8, 0x00u8, 0x05u8, 0x41u8, 0x42u8])
+    assert r_t3 is .Err(.TruncatedOption { .. })
+}
+
+test "extended_option_lengths_13_and_14" {
+    let lens: [u64; 6] = [0u64, 12u64, 13u64, 268u64, 269u64, 310u64]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let target_len: u64 = lens[i]
+        let val: Vec<u8> = Vec.with_capacity<u8>(target_len)
+        let k: u64 = 0u64
+        while k < target_len {
+            val.push(((k * 7u64 + 3u64) & 0xFFu64).to_u8())
+            k += 1u64
+        }
+        let p: Packet = Packet.new(.Confirmable, MessageCode.put(), i.to_u16())
+        p.add_option(.ProxyUri, move val)
+        let wire: Vec<u8> = encode_packet(p)?
+        let v: PacketView = PacketView.parse(wire.view_of())?
+        let it: OptionIter = v.options()
+        let .Some(ov) = it.next()? else { assert false; return }
+        assert ov.option() == .ProxyUri
+        assert ov.value.len() == target_len
+        if target_len > 0u64 {
+            assert ov.value[0u64] == 3u8
+            assert ov.value[target_len - 1u64] == (((target_len - 1u64) * 7u64 + 3u64) & 0xFFu64).to_u8()
+        }
+        i += 1u64
+    }
+}
+
+test "payload_marker_empty_payload_rejected" {
+    // RFC 7252 Section 3: 0xFF followed by zero bytes MUST fail as message format error
+    let empty_after_ff: Result<PacketView, CoapError> = try PacketView.parse([
+        0x40u8, 0x01u8, 0x00u8, 0x01u8, 0xFFu8,
+    ])
+    assert empty_after_ff is .Err(.EmptyPayloadAfterMarker { offset: 4u64 })
+
+    // 0xFF after an option with zero payload bytes MUST also fail
+    let empty_after_opt_ff: Result<PacketView, CoapError> = try PacketView.parse([
+        0x40u8, 0x01u8, 0x00u8, 0x01u8, 0xB1u8, 0x61u8, 0xFFu8,
+    ])
+    assert empty_after_opt_ff is .Err(.EmptyPayloadAfterMarker { offset: 6u64 })
+
+    // 0xFF followed by 1 byte succeeds
+    let ok1: PacketView = PacketView.parse([
+        0x40u8, 0x45u8, 0x00u8, 0x01u8, 0xFFu8, 0x42u8,
+    ])?
+    assert ok1.has_payload()
+    assert opt_bytes_eq(ok1.payload(), [0x42u8])
+}
+
+test "all_coap_options_and_rfc7252_flags" {
+    let n: u32 = 0u32
+    while n < 512u32 {
+        let opt: CoapOption = CoapOption.from_u16(n.to_u16())
+        assert opt.to_u16() == n.to_u16()
+        assert opt.is_critical() != opt.is_elective()
+        assert opt.is_unsafe_to_forward() != opt.is_safe_to_forward()
+        n += 1u32
+    }
+
+    // RFC 7252 Table 4 property spot-checks
+    assert CoapOption.UriPath.is_critical()
+    assert CoapOption.UriPath.is_unsafe_to_forward()
+    assert CoapOption.UriPath.is_repeatable()
+    assert CoapOption.ETag.is_elective()
+    assert CoapOption.ETag.is_safe_to_forward()
+    assert CoapOption.ETag.is_repeatable()
+    assert CoapOption.Size1.is_elective()
+    assert CoapOption.Size1.is_no_cache_key()
+    assert CoapOption.Size2.is_no_cache_key()
+    assert CoapOption.NoResponse.to_u16() == 258u16
+    assert CoapOption.Block2.to_u16() == 23u16
+    assert CoapOption.Block1.to_u16() == 27u16
+    assert CoapOption.Observe.to_u16() == 6u16
+    assert CoapOption.RequestTag.to_u16() == 292u16
+}
+
+test "compact_uint_encoding_no_leading_zeros" {
+    // 0 encodes to 0 bytes (RFC 7252 Section 3.2)
+    assert encode_uint32(0u32).len() == 0u64
+    assert decode_uint32([])? == 0u32
+
+    let samples: [u32; 8] = [
+        0u32, 1u32, 255u32, 256u32, 65535u32, 65536u32, 0x00FF_FFFFu32, 0xFFFF_FFFFu32,
+    ]
+    let expected_lens: [u64; 8] = [0u64, 1u64, 1u64, 2u64, 2u64, 3u64, 3u64, 4u64]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let enc: Vec<u8> = encode_uint32(samples[i])
+        assert enc.len() == expected_lens[i]
+        if enc.len() > 0u64 {
+            // Must never emit leading zero bytes
+            assert enc[0u64] != 0u8
+        }
+        assert decode_uint32(enc.view_of())? == samples[i]
+        i += 1u64
+    }
+
+    // u64 compact encoding
+    let u64_val: u64 = 0x0102_0304_0506_0708u64
+    let enc64: Vec<u8> = encode_uint64(u64_val)
+    assert enc64.len() == 8u64
+    assert decode_uint64(enc64.view_of())? == u64_val
+    assert encode_uint64(0u64).len() == 0u64
+
+    // Reject oversized uints
+    let err16: Result<u16, CoapError> = try decode_uint16([1u8, 2u8, 3u8])
+    assert err16 is .Err(.InvalidUintLength { len: 3u64, max_bytes: 2u64 })
+    let err32: Result<u32, CoapError> = try decode_uint32([1u8, 2u8, 3u8, 4u8, 5u8])
+    assert err32 is .Err(.InvalidUintLength { len: 5u64, max_bytes: 4u64 })
+}
+
+test "block_value_rfc7959_block1_block2" {
+    let szx: u8 = 0u8
+    while szx <= 6u8 {
+        let expected_size: u32 = 16u32 << szx.to_u32()
+        let bv: BlockValue = BlockValue.from_size(42u32, true, expected_size)?
+        assert bv.szx == szx
+        assert bv.block_size() == expected_size
+        assert bv.byte_offset() == 42u64 * expected_size.to_u64()
+        let enc: Vec<u8> = bv.encode()
+        let dec: BlockValue = BlockValue.decode(enc.view_of())?
+        assert dec == bv
+        szx += 1u8
+    }
+
+    // Block num=0, more=false, szx=0 encodes to empty slice (0 bytes)
+    let b0: BlockValue = BlockValue.new(0u32, false, 0u8)?
+    assert b0.encode().len() == 0u64
+    assert BlockValue.decode([])? == b0
+
+    // Max 20-bit block num = 0xFFFFF (3 bytes)
+    let bmax: BlockValue = BlockValue.new(0x000F_FFFFu32, true, 6u8)?
+    let bmax_enc: Vec<u8> = bmax.encode()
+    assert bmax_enc.len() == 3u64
+    assert BlockValue.decode(bmax_enc.view_of())? == bmax
+
+    // from_max_size clamps like coap-lite (1158 -> 1024 -> szx 6; 256 -> szx 4)
+    assert BlockValue.from_max_size(0u32, false, 1158u32)?.szx == 6u8
+    assert BlockValue.from_max_size(0u32, false, 256u32)?.szx == 4u8
+    assert BlockValue.from_max_size(0u32, false, 31u32)?.szx == 0u8
+
+    // Reject reserved szx=7, num > 0xFFFFF, >3 bytes, invalid size
+    assert (try BlockValue.new(0u32, false, 7u8)) is .Err(.InvalidBlockSzx { szx: 7u8 })
+    assert (try BlockValue.decode([0x07u8])) is .Err(.InvalidBlockSzx { szx: 7u8 })
+    assert (try BlockValue.new(0x0010_0000u32, false, 0u8)) is .Err(.InvalidBlockNum { .. })
+    assert (try BlockValue.decode([1u8, 2u8, 3u8, 4u8])) is .Err(.InvalidUintLength { len: 4u64, max_bytes: 3u64 })
+    assert (try BlockValue.from_size(0u32, false, 100u32)) is .Err(.InvalidBlockSize { size: 100u32 })
+}
+
+test "observe_rfc7641_and_content_format_iana" {
+    assert ObserveAction.from_u32(0u32)? == .Register
+    assert ObserveAction.from_u32(1u32)? == .Deregister
+    assert (try ObserveAction.from_u32(2u32)) is .Err(.InvalidObserveValue { value: 2u32 })
+
+    assert encode_observe(0u32)?.len() == 0u64
+    assert decode_observe([])? == 0u32
+    let obs_max: Vec<u8> = encode_observe(MAX_OBSERVE_SEQ)?
+    assert obs_max.len() == 3u64
+    assert decode_observe(obs_max.view_of())? == MAX_OBSERVE_SEQ
+    assert (try encode_observe(MAX_OBSERVE_SEQ + 1u32)) is .Err(.InvalidObserveValue { .. })
+    assert (try decode_observe([1u8, 2u8, 3u8, 4u8])) is .Err(.InvalidUintLength { .. })
+
+    // RFC 7641 Section 3.4 24-bit wrap-around freshness
+    assert observe_is_newer(10u32, 11u32)
+    assert !observe_is_newer(11u32, 10u32)
+    assert !observe_is_newer(42u32, 42u32)
+    assert observe_is_newer(0x00FF_FFFEu32, 5u32)
+    assert !observe_is_newer(5u32, 0x00FF_FFFEu32)
+
+    // Content-Format IANA registry round-trips
+    let formats: [ContentFormat; 10] = [
+        .TextPlain,
+        .ApplicationLinkFormat,
+        .ApplicationXml,
+        .ApplicationOctetStream,
+        .ApplicationExi,
+        .ApplicationJson,
+        .ApplicationCbor,
+        .ApplicationSenmlJson,
+        .ApplicationSenmlCbor,
+        .ImageSvgXml,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let cf: ContentFormat = formats[i]
+        let raw_id: u16 = cf.to_u16()
+        assert ContentFormat.from_u16_known(raw_id)? == cf
+        let enc: Vec<u8> = cf.encode()
+        assert ContentFormat.decode(enc.view_of())? == cf
+        i += 1u64
+    }
+    assert ContentFormat.from_u16(9999u16) == .Unknown(9999u16)
+    assert (try ContentFormat.from_u16_known(9999u16)) is .Err(.InvalidContentFormat { raw: 9999u16 })
+}

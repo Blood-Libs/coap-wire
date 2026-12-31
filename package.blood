@@ -1,0 +1,11 @@
+/// Zero-allocation binary codec for CoAP (Constrained Application Protocol):
+/// RFC 7252 (CoAP over UDP), RFC 7641 (Observe), RFC 7959 (Block-Wise Transfers),
+/// RFC 8323 (CoAP over TCP/TLS/WebSockets), and RFC 6690 (CoRE Link Format).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "coap_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
